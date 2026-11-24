@@ -1,0 +1,13 @@
+.git
+.github
+node_modules
+dist
+tests
+docs/private
+.tmp-*
+*.tgz
+*.log
+.env
+.env.*
+auth.json
+raw-0b

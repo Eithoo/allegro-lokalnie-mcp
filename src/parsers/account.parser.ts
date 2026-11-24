@@ -1,0 +1,296 @@
+/**
+ * @fileoverview Cheerio-based Phoenix SSR HTML & React JSON island parsers for
+ * authenticated Allegro Lokalnie `/konto/*` pages:
+ * - `/konto/oferty/obserwowane` (`data-followed-items.offers`)
+ * - `/konto/wyszukiwania/obserwowane` (`data-followed-items.searches`)
+ * - `/konto/oferty/licytuje` (`[data-testid="my-offers-list"]`)
+ * - `/konto/oferty/kupione` (`data-my-account-bought.transactions`)
+ */
+
+import * as cheerio from 'cheerio';
+import { DEFAULT_DOMAIN, type LokalnieDomain } from '../config/domains.js';
+import type {
+  RawBoughtTransactions,
+  RawFollowedItemsOffers,
+  RawFollowedItemsSearches,
+} from '../types/api.js';
+import type {
+  NormalizedFavoriteItem,
+  NormalizedListingSummary,
+  NormalizedMyBidItem,
+  NormalizedSavedSearch,
+  OfferType,
+} from '../types/domain.js';
+import {
+  cleanText,
+  computeAuctionTiming,
+  formatPlnDisplay,
+  groszeToPln,
+  parseListingIdOrUrl,
+  parsePolishPricePln,
+  safeParseJson,
+} from '../utils/formatters.js';
+
+function resolveOfferLocation(
+  rawLocation: { city?: string; state?: string } | string | undefined
+): { city?: string; region?: string; fullLocation: string } {
+  if (typeof rawLocation === 'string') {
+    const trimmed = rawLocation.trim();
+    return {
+      ...(trimmed ? { city: trimmed } : {}),
+      fullLocation: trimmed,
+    };
+  }
+  if (rawLocation && typeof rawLocation === 'object') {
+    const city = typeof rawLocation.city === 'string' ? rawLocation.city.trim() : undefined;
+    const region = typeof rawLocation.state === 'string' ? rawLocation.state.trim() : undefined;
+    const fullLocation = [city, region].filter(Boolean).join(', ');
+    return {
+      ...(city ? { city } : {}),
+      ...(region ? { region } : {}),
+      fullLocation,
+    };
+  }
+  return { fullLocation: '' };
+}
+
+/**
+ * Parses `/konto/oferty/obserwowane` HTML (`div[data-followed-items]`).
+ */
+export function parseFollowedOffersHtml<TDomain extends string = LokalnieDomain>(
+  html: string,
+  domain: TDomain = DEFAULT_DOMAIN as TDomain
+): NormalizedFavoriteItem<TDomain>[] {
+  const $ = cheerio.load(html);
+  const rawJson = $('[data-followed-items]').first().attr('data-followed-items');
+  const parsed = safeParseJson<RawFollowedItemsOffers>(rawJson);
+  const offers = Array.isArray(parsed?.offers) ? parsed.offers : [];
+
+  return offers.map((offer) => {
+    const rawUrl = offer.url?.trim() || `/oferta/${offer.id}`;
+    const resolvedUrl = new URL(rawUrl, `https://${domain}`).toString();
+    let slug: string | undefined;
+    try {
+      slug = parseListingIdOrUrl(resolvedUrl).slug;
+    } catch {
+      // Non-standard archive path fallback
+    }
+
+    const priceCents =
+      typeof offer.prices?.current_price_cents === 'number'
+        ? offer.prices.current_price_cents
+        : typeof offer.prices?.price_cents === 'number'
+          ? offer.prices.price_cents
+          : undefined;
+    const pricePln = priceCents !== undefined ? groszeToPln(priceCents) : null;
+    const isReduced = offer.prices?.reduced_price ?? offer.prices?.['reduced_price?'];
+    const previousPln =
+      typeof offer.prices?.initial_price_cents === 'number' &&
+      priceCents !== undefined &&
+      (isReduced === true ||
+        (isReduced !== false && offer.prices.initial_price_cents > priceCents))
+        ? groszeToPln(offer.prices.initial_price_cents)
+        : undefined;
+
+    const offerType: OfferType | undefined =
+      offer.type === 'bidding' || offer.type === 'buy_now' || offer.type === 'classified'
+        ? offer.type
+        : undefined;
+
+    const endingAt =
+      offer.bidding_stats?.end_datetime ?? offer.bidding_stats?.ending_at ?? undefined;
+    const endingInSeconds = endingAt
+      ? computeAuctionTiming(endingAt).remainingSeconds
+      : undefined;
+
+    const summary: NormalizedListingSummary<TDomain> = {
+      platform: 'allegro_lokalnie',
+      id: offer.id,
+      ...(slug ? { slug } : {}),
+      title: offer.title,
+      url: resolvedUrl,
+      domain,
+      price: {
+        amount: pricePln,
+        ...(previousPln !== undefined ? { previousAmount: previousPln } : {}),
+        currency: 'PLN',
+        display: formatPlnDisplay(pricePln),
+        negotiable: Boolean(offer.prices?.negotiable),
+        free: pricePln === 0 && offerType !== 'bidding',
+        exchange: false,
+      },
+      location: resolveOfferLocation(offer.location),
+      createdAt: '',
+      ...(offer.image?.url ? { thumbnailUrl: offer.image.url } : {}),
+      photosCount: offer.image?.url ? 1 : 0,
+      isPromoted: false,
+      isBusiness: false,
+      deliveryAvailable: Boolean(offer.smart || offerType !== 'classified'),
+      ...(offer.smart ? { smartEligible: true } : {}),
+      ...(offerType ? { offerType } : {}),
+      ...(offer.bidding_stats?.bidders_count !== undefined
+        ? { biddersCount: offer.bidding_stats.bidders_count }
+        : {}),
+      ...(offer.bidding_stats?.bids_count !== undefined
+        ? { bidsCount: offer.bidding_stats.bids_count }
+        : {}),
+      ...(endingAt ? { endingAt } : {}),
+      ...(endingInSeconds !== undefined ? { endingInSeconds } : {}),
+    };
+
+    return {
+      adId: offer.id,
+      listing: summary,
+    };
+  });
+}
+
+/**
+ * Parses `/konto/wyszukiwania/obserwowane` HTML (`div[data-followed-items]`).
+ */
+export function parseSavedSearchesHtml(
+  html: string,
+  domain: LokalnieDomain = DEFAULT_DOMAIN
+): NormalizedSavedSearch[] {
+  const $ = cheerio.load(html);
+  const rawJson = $('[data-followed-items]').first().attr('data-followed-items');
+  const parsed = safeParseJson<RawFollowedItemsSearches>(rawJson);
+  const searches = Array.isArray(parsed?.searches) ? parsed.searches : [];
+
+  return searches.map((entry) => {
+    const resolvedUrl = entry.url
+      ? new URL(entry.url, `https://${domain}`).toString()
+      : undefined;
+    return {
+      id: entry.id,
+      ...(entry.title || entry.name ? { title: entry.title ?? entry.name } : {}),
+      ...(resolvedUrl ? { url: resolvedUrl } : {}),
+      ...(entry.created_at ? { createdAt: entry.created_at } : {}),
+      ...(typeof entry.notifications_enabled === 'boolean'
+        ? { notificationsEnabled: entry.notifications_enabled }
+        : {}),
+    };
+  });
+}
+
+/**
+ * Parses `/konto/oferty/licytuje` HTML (`[data-testid="my-offers-list"]`).
+ */
+export function parseMyBiddingHtml<TDomain extends string = LokalnieDomain>(
+  html: string,
+  domain: TDomain = DEFAULT_DOMAIN as TDomain
+): NormalizedMyBidItem<TDomain>[] {
+  const $ = cheerio.load(html);
+  const container = $('[data-testid="my-offers-list"], .mal-offers-listing__container').first();
+  if (container.length === 0 || container.find('.listing__body__empty-results').length > 0) {
+    return [];
+  }
+
+  const results: NormalizedMyBidItem<TDomain>[] = [];
+  const seenUrls = new Set<string>();
+
+  const rows = container.find('article, [data-offer-id], .mal-offer-card, .mlc-itembox__container');
+  const candidates = rows.length > 0 ? rows : container.find('a[href*="/oferta/"]').parent();
+
+  candidates.each((index, el) => {
+    const $row = $(el);
+    const $link = $row.is('a[href*="/oferta/"]')
+      ? $row
+      : $row.find('a[href*="/oferta/"]').first();
+    const rawHref = $link.attr('href')?.trim();
+    if (!rawHref) {
+      return;
+    }
+
+    const fullUrl = new URL(rawHref, `https://${domain}`).toString();
+    if (seenUrls.has(fullUrl)) {
+      return;
+    }
+    seenUrls.add(fullUrl);
+
+    let slug: string | undefined;
+    try {
+      slug = parseListingIdOrUrl(fullUrl).slug;
+    } catch {
+      // Non-standard path
+    }
+
+    const offerId =
+      $row.attr('data-offer-id')?.trim() ||
+      $row.find('[data-card-analytics-click]').first().attr('data-card-analytics-click')?.trim() ||
+      slug ||
+      `bid-${index + 1}`;
+
+    const title =
+      cleanText($row.find('h2, h3, .mlc-itembox__title, [class*="title"]').first().text()) ||
+      cleanText($link.text()) ||
+      slug ||
+      offerId;
+
+    const pricePln = parsePolishPricePln(
+      cleanText($row.find('.ml-offer-price, [class*="price"]').first().text())
+    );
+    const rowTextLower = cleanText($row.text()).toLowerCase();
+
+    let status: NormalizedMyBidItem<TDomain>['status'] = 'active';
+    if (rowTextLower.includes('wygrywasz') || rowTextLower.includes('najwyższa')) {
+      status = 'winning';
+    } else if (rowTextLower.includes('przebit') || rowTextLower.includes('przegrywasz')) {
+      status = 'outbid';
+    } else if (rowTextLower.includes('zakończon') || rowTextLower.includes('zakonczon')) {
+      status = 'ended';
+    }
+
+    const endingAt = $row.find('time[datetime]').first().attr('datetime')?.trim();
+
+    results.push({
+      platform: 'allegro_lokalnie',
+      domain,
+      offerId,
+      title,
+      url: fullUrl,
+      status,
+      pricePln,
+      currency: 'PLN',
+      ...(endingAt ? { endingAt } : {}),
+    });
+  });
+
+  return results;
+}
+
+/**
+ * Parses `/konto/oferty/kupione` HTML (`[data-my-account-bought]`).
+ */
+export function parseBoughtTransactionsHtml<TDomain extends string = LokalnieDomain>(
+  html: string,
+  domain: TDomain = DEFAULT_DOMAIN as TDomain
+): NormalizedMyBidItem<TDomain>[] {
+  const $ = cheerio.load(html);
+  const rawJson = $('[data-my-account-bought]').first().attr('data-my-account-bought');
+  const parsed = safeParseJson<RawBoughtTransactions>(rawJson);
+  const transactions = Array.isArray(parsed?.transactions) ? parsed.transactions : [];
+
+  const items: NormalizedMyBidItem<TDomain>[] = [];
+  for (const tx of transactions) {
+    for (const txItem of tx.items ?? []) {
+      const offerId = txItem.offer_id ?? txItem.id ?? tx.transaction_id;
+      const rawUrl = txItem.url?.trim() || (txItem.slug ? `/oferta/${txItem.slug}` : '');
+      const url = rawUrl ? new URL(rawUrl, `https://${domain}`).toString() : `https://${domain}/`;
+      const cents = txItem.price_cents ?? tx.total_price_cents;
+      items.push({
+        platform: 'allegro_lokalnie',
+        domain,
+        offerId,
+        title: txItem.title ?? `Transaction ${tx.transaction_id}`,
+        url,
+        status: 'won',
+        pricePln: typeof cents === 'number' ? groszeToPln(cents) : null,
+        currency: 'PLN',
+        transactionId: tx.transaction_id,
+      });
+    }
+  }
+
+  return items;
+}

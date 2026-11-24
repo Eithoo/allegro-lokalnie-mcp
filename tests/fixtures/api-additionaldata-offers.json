@@ -1,0 +1,26 @@
+[
+  {
+    "item_type": "bidding",
+    "item_id": "playstation-2-ps2-karta-pamieci-orginalne-dwie-sztuki",
+    "item_brand": "Sony",
+    "item_category": "Karty pamięci",
+    "item_category_path": "Elektronika>Konsole i automaty>Sony PlayStation 2 (PS2)>Karty pamięci",
+    "item_name": "PlayStation 2 PS2 karta pamięci orginalne. Dwie sztuki",
+    "item_price": "30.00",
+    "item_quantity": 1,
+    "item_root_category": "Elektronika",
+    "item_variant": "very_good"
+  },
+  {
+    "item_type": "bidding",
+    "item_id": "acer-predator-gamingowy-od-1-zl",
+    "item_brand": null,
+    "item_category": "Laptopy",
+    "item_category_path": "Elektronika>Komputery>Laptopy",
+    "item_name": "Acer Predator gamingowy od 1 zl",
+    "item_price": "3.00",
+    "item_quantity": 1,
+    "item_root_category": "Elektronika",
+    "item_variant": "visibly_used"
+  }
+]

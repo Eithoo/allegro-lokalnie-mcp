@@ -1,0 +1,73 @@
+{
+  "name": "allegro-lokalnie-mcp",
+  "version": "0.1.0",
+  "description": "Ultra-lightweight, zero-browser Model Context Protocol (MCP) server and TypeScript library for Allegro Lokalnie using HTTP/2 TLS fingerprint impersonation and cheerio SSR parsing",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "allegro-lokalnie-mcp": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "docs/CONTRIBUTING.md",
+    "docs/SECURITY.md",
+    "docs/installation.md",
+    "docs/test-infrastructure.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "prepare": "npm run build",
+    "dev": "tsup --watch",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "node -e \"const p=process.cwd();const c=process.platform==='win32'&&p[0]>='a'&&p[0]<='z'&&p[1]===':'?p[0].toUpperCase()+p.slice(1):p;const {spawnSync}=require('child_process');const r=spawnSync(process.platform==='win32'?'npx.cmd':'npx',['vitest','run',...process.argv.slice(1)],{cwd:c,stdio:'inherit',shell:true});process.exit(r.status??0)\"",
+    "test:watch": "vitest"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "mcp-server",
+    "allegro-lokalnie",
+    "allegrolokalnie",
+    "marketplace",
+    "auctions",
+    "got-scraping",
+    "cheerio",
+    "lightweight"
+  ],
+  "author": "Eithoo",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Eithoo/allegro-lokalnie-mcp.git"
+  },
+  "homepage": "https://github.com/Eithoo/allegro-lokalnie-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/Eithoo/allegro-lokalnie-mcp/issues"
+  },
+  "license": "GPL-3.0-or-later",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.23.0",
+    "cheerio": "^1.0.0",
+    "got-scraping": "^4.1.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "tsup": "^9.0.0",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.0"
+  }
+}

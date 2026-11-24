@@ -1,0 +1,773 @@
+{
+  "offers": [
+    {
+      "id": "d7a4e2fb-abf2-4486-9d9e-27017e33e11b",
+      "type": "buy_now",
+      "title": "Laptop HP 15s-fq2xxx | Intel i3 11 gen. | 16 GB RAM | SSD 256 GB",
+      "slug": "laptop-hp-15sfq2xxx-or-intel-i3-or-16-gb-ram-or-ssd-256-gb",
+      "city": "Żory",
+      "price_cents": 75000,
+      "condition": "visibly_used",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1eb868/6501b56b49cb9c0fc6a09d06089e",
+      "seller_name": "Client:122514035",
+      "bidders_count": null,
+      "price_negotiable": true,
+      "ending_at": null,
+      "smart": true,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [],
+      "seller_badges": [
+        {
+          "title": "Często sprzedaje",
+          "badge_type": "active_seller",
+          "tooltip": "Sprzedający w ciągu ostatnich 90 dni wystawił min. 6 ogłoszeń i sprzedał min. 3 przedmioty."
+        }
+      ],
+      "prices": {
+        "price_cents": 75000,
+        "initial_price_cents": 99900,
+        "price_reduction_percentage": 24.924924924924923,
+        "reduced_price?": true
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/laptop-hp-15sfq2xxx-or-intel-i3-or-16-gb-ram-or-ssd-256-gb",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "buy_now",
+        "title": "Laptop HP 15s-fq2xxx | Intel i3 11 gen. | 16 GB RAM | SSD 256 GB",
+        "source": null,
+        "inserted_at": "2026-10-13T16:51:10.762497Z",
+        "offer_id": "d7a4e2fb-abf2-4486-9d9e-27017e33e11b",
+        "seller_id": "3fb577b2-fcd3-47f3-b59c-b7d771f4fcbd",
+        "price_cents": 75000,
+        "updated_at": "2026-10-29T07:11:30.191226Z",
+        "slug": "laptop-hp-15sfq2xxx-or-intel-i3-or-16-gb-ram-or-ssd-256-gb",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "visibly_used",
+        "created_at": "2026-10-13T16:51:10.324630Z",
+        "brand": "HP",
+        "inventory_quantity": 1
+      }
+    },
+    {
+      "id": "55640233-59b4-44ba-8ac5-8da5fe4a9459",
+      "type": "buy_now",
+      "title": "LAPTOP APPLE MACBOOK AIR M2 8/256GB 2022 Midnight 90% KOMPLET",
+      "slug": "laptop-apple-macbook-air-m2-8256gb-2022-midnight-90-komplet",
+      "city": "Wicko",
+      "price_cents": 244000,
+      "condition": "visibly_used",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1e9c0a/b4d454b44c1c86df5300da798f71",
+      "seller_name": "wyspiarz_2009",
+      "bidders_count": null,
+      "price_negotiable": false,
+      "ending_at": null,
+      "smart": true,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [],
+      "seller_badges": [],
+      "prices": {
+        "price_cents": 244000,
+        "initial_price_cents": 249000,
+        "price_reduction_percentage": 2.0080321285140563,
+        "reduced_price?": true
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/laptop-apple-macbook-air-m2-8256gb-2022-midnight-90-komplet",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "buy_now",
+        "title": "LAPTOP APPLE MACBOOK AIR M2 8/256GB 2022 Midnight 90% KOMPLET",
+        "source": null,
+        "inserted_at": "2026-11-04T17:12:14.363191Z",
+        "offer_id": "55640233-59b4-44ba-8ac5-8da5fe4a9459",
+        "seller_id": "db5080d2-fb1f-44db-9444-561efa9f74af",
+        "price_cents": 244000,
+        "updated_at": "2026-11-09T12:31:41.545148Z",
+        "slug": "laptop-apple-macbook-air-m2-8256gb-2022-midnight-90-komplet",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "visibly_used",
+        "created_at": "2026-11-04T17:12:13.859481Z",
+        "brand": "Apple",
+        "inventory_quantity": 1
+      }
+    },
+    {
+      "id": "b33e03d5-ca97-4062-a6f5-a6af86c87bcd",
+      "type": "buy_now",
+      "title": "Dell Inspiron 15 3511 16GB/512GB i5-11gen",
+      "slug": "dell-inspiron-15-3155-16gb512gb-i511gen",
+      "city": "Obsza",
+      "price_cents": 95000,
+      "condition": "very_good",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1e4d5a/80844ece47a5b73389bfe214fe34",
+      "seller_name": "Client:82890157",
+      "bidders_count": null,
+      "price_negotiable": true,
+      "ending_at": null,
+      "smart": true,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [],
+      "seller_badges": [
+        {
+          "title": "Często sprzedaje",
+          "badge_type": "active_seller",
+          "tooltip": "Sprzedający w ciągu ostatnich 90 dni wystawił min. 6 ogłoszeń i sprzedał min. 3 przedmioty."
+        }
+      ],
+      "prices": {
+        "price_cents": 95000,
+        "initial_price_cents": 110000,
+        "price_reduction_percentage": 13.636363636363635,
+        "reduced_price?": true
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/dell-inspiron-15-3155-16gb512gb-i511gen",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "buy_now",
+        "title": "Dell Inspiron 15 3511 16GB/512GB i5-11gen",
+        "source": "offer",
+        "inserted_at": "2026-11-08T14:37:07.514323Z",
+        "offer_id": "b33e03d5-ca97-4062-a6f5-a6af86c87bcd",
+        "seller_id": "4d54eacb-d106-494d-b9a3-4fc9ab1ea996",
+        "price_cents": 95000,
+        "updated_at": "2026-11-15T20:56:40.573880Z",
+        "slug": "dell-inspiron-15-3155-16gb512gb-i511gen",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "very_good",
+        "created_at": "2026-11-08T14:37:06.980881Z",
+        "brand": "Dell",
+        "inventory_quantity": 1
+      }
+    },
+    {
+      "id": "7e5f21fc-4f77-4f5b-92dd-9d7915cacf6a",
+      "type": "buy_now",
+      "title": "Laptop Apple MacBook Air M4 13.6\" 24GB RAM 1TB SSD, gw",
+      "slug": "laptop-apple-macbook-air-m4-136-24gb-ram-1tb-ssd-gw",
+      "city": "Wyrzysk",
+      "price_cents": 620000,
+      "condition": "very_good",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1e9ca0/c5bab5c74797a7c10d86751a6b9d",
+      "seller_name": "hidden83",
+      "bidders_count": null,
+      "price_negotiable": false,
+      "ending_at": null,
+      "smart": true,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [],
+      "seller_badges": [],
+      "prices": {
+        "price_cents": 620000,
+        "initial_price_cents": 670000,
+        "price_reduction_percentage": 7.462686567164178,
+        "reduced_price?": true
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/laptop-apple-macbook-air-m4-136-24gb-ram-1tb-ssd-gw",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "buy_now",
+        "title": "Laptop Apple MacBook Air M4 13.6\" 24GB RAM 1TB SSD, gw",
+        "source": "offer",
+        "inserted_at": "2026-10-26T18:38:13.718004Z",
+        "offer_id": "7e5f21fc-4f77-4f5b-92dd-9d7915cacf6a",
+        "seller_id": "8c49c90f-c727-4183-8999-60d2bf6b8018",
+        "price_cents": 620000,
+        "updated_at": "2026-11-18T12:37:18.989196Z",
+        "slug": "laptop-apple-macbook-air-m4-136-24gb-ram-1tb-ssd-gw",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "very_good",
+        "created_at": "2026-10-26T18:38:12.776627Z",
+        "brand": "Apple",
+        "inventory_quantity": 1
+      }
+    },
+    {
+      "id": "fe8e659b-cea5-471e-98ae-f336ca23b102",
+      "type": "buy_now",
+      "title": "Laptop Cepter Cloud, AMD Ryzen 7 5700U, 16 GB RAM, 512 GB SSD",
+      "slug": "laptop-cepter-cloud-amd-ryzen-7-5700u-16-gb-ram-512-gb-ssd",
+      "city": "wołomin",
+      "price_cents": 99900,
+      "condition": "very_good",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1eedf2/eefe26a3452a976d5411f24c2c9f",
+      "seller_name": "michalw72",
+      "bidders_count": null,
+      "price_negotiable": true,
+      "ending_at": null,
+      "smart": true,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [],
+      "seller_badges": [],
+      "prices": {
+        "price_cents": 99900,
+        "initial_price_cents": 109900,
+        "price_reduction_percentage": 9.099181073703367,
+        "reduced_price?": true
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/laptop-cepter-cloud-amd-ryzen-7-5700u-16-gb-ram-512-gb-ssd",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "buy_now",
+        "title": "Laptop Cepter Cloud, AMD Ryzen 7 5700U, 16 GB RAM, 512 GB SSD",
+        "source": null,
+        "inserted_at": "2026-07-29T11:31:02.291424Z",
+        "offer_id": "fe8e659b-cea5-471e-98ae-f336ca23b102",
+        "seller_id": "f493a969-845e-4daa-bcf8-fa51c1582437",
+        "price_cents": 99900,
+        "updated_at": "2026-08-26T11:58:47.447484Z",
+        "slug": "laptop-cepter-cloud-amd-ryzen-7-5700u-16-gb-ram-512-gb-ssd",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "very_good",
+        "created_at": "2026-07-29T11:31:02.015264Z",
+        "brand": "Cepter",
+        "inventory_quantity": 1
+      }
+    },
+    {
+      "id": "979481d9-1f60-4a5f-ab66-fbd5ecf1dcef",
+      "type": "buy_now",
+      "title": "Laptop ASUS ExpertBook B1 (B1400) [Intel i5 1135G7 | 16GB RAM | Intel Xe]",
+      "slug": "laptop-asus-expertbook-b1-b1400-intel-i5-1135g7-or-16gb-ram-or-intel-xe",
+      "city": "Swarzędz",
+      "price_cents": 150000,
+      "condition": "very_good",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1efc50/c97c1d52429b9c54b8c5d66ecd86",
+      "seller_name": "Marjan618",
+      "bidders_count": null,
+      "price_negotiable": false,
+      "ending_at": null,
+      "smart": true,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [],
+      "seller_badges": [],
+      "prices": {
+        "price_cents": 150000,
+        "initial_price_cents": 179000,
+        "price_reduction_percentage": 16.201117318435752,
+        "reduced_price?": true
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/laptop-asus-expertbook-b1-b1400-intel-i5-1135g7-or-16gb-ram-or-intel-xe",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "buy_now",
+        "title": "Laptop ASUS ExpertBook B1 (B1400) [Intel i5 1135G7 | 16GB RAM | Intel Xe]",
+        "source": "offer",
+        "inserted_at": "2026-09-21T11:27:24.053330Z",
+        "offer_id": "979481d9-1f60-4a5f-ab66-fbd5ecf1dcef",
+        "seller_id": "d786fb89-7251-4e08-9baa-f47f76f56b35",
+        "price_cents": 150000,
+        "updated_at": "2026-11-21T19:16:15.411801Z",
+        "slug": "laptop-asus-expertbook-b1-b1400-intel-i5-1135g7-or-16gb-ram-or-intel-xe",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "very_good",
+        "created_at": "2026-09-21T11:27:23.758841Z",
+        "brand": "ASUS",
+        "inventory_quantity": 1
+      }
+    },
+    {
+      "id": "a21c3330-afed-4a8a-a720-1ccf6578a848",
+      "type": "bidding",
+      "title": "Laptop HP 440 G8 Intel i3-1115G4 SSD 256 GB 16 GB RAM Full HD mega komplet.",
+      "slug": "laptop-hp-440-g8-intel-i3-1115g4-ssd-256-gb-16-gb-ram-full-hd-mega-komplet",
+      "city": "Przemyśl",
+      "price_cents": 45200,
+      "condition": "visibly_used",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1e9072/70469f5a4cd39d8fe36a14c2f13e",
+      "seller_name": "Orzech-32",
+      "bidders_count": 12,
+      "price_negotiable": false,
+      "ending_at": "2026-11-26T18:02:04.035710Z",
+      "smart": true,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [],
+      "seller_badges": [
+        {
+          "title": "Często sprzedaje",
+          "badge_type": "active_seller",
+          "tooltip": "Sprzedający w ciągu ostatnich 90 dni wystawił min. 6 ogłoszeń i sprzedał min. 3 przedmioty."
+        }
+      ],
+      "prices": {
+        "price_cents": 45200,
+        "initial_price_cents": 100,
+        "price_reduction_percentage": 0,
+        "reduced_price?": false
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/laptop-hp-440-g8-intel-i3-1115g4-ssd-256-gb-16-gb-ram-full-hd-mega-komplet",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "bidding",
+        "title": "Laptop HP 440 G8 Intel i3-1115G4 SSD 256 GB 16 GB RAM Full HD mega komplet.",
+        "source": "offer",
+        "inserted_at": "2026-11-19T18:02:05.225308Z",
+        "offer_id": "a21c3330-afed-4a8a-a720-1ccf6578a848",
+        "seller_id": "753a4cdc-ce52-423b-891d-1904f073f602",
+        "price_cents": 45200,
+        "updated_at": "2026-11-22T22:53:51.052122Z",
+        "slug": "laptop-hp-440-g8-intel-i3-1115g4-ssd-256-gb-16-gb-ram-full-hd-mega-komplet",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "visibly_used",
+        "created_at": "2026-11-19T18:02:03.964496Z",
+        "brand": "HP",
+        "inventory_quantity": 1
+      }
+    },
+    {
+      "id": "16a5ec71-40b9-49a9-8656-4d7c6c92c510",
+      "type": "buy_now",
+      "title": "Laptop HP 15 dw3113nw, torba, opis.",
+      "slug": "laptop-hp-15-dw3113nw-opis",
+      "city": "Ruda Śląska",
+      "price_cents": 120000,
+      "condition": "very_good",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1e3218/597827c3483cadcd2ed255cb4f24",
+      "seller_name": "MISIEK113DELTA",
+      "bidders_count": null,
+      "price_negotiable": true,
+      "ending_at": null,
+      "smart": true,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [],
+      "seller_badges": [
+        {
+          "title": "Często sprzedaje",
+          "badge_type": "active_seller",
+          "tooltip": "Sprzedający w ciągu ostatnich 90 dni wystawił min. 6 ogłoszeń i sprzedał min. 3 przedmioty."
+        }
+      ],
+      "prices": {
+        "price_cents": 120000,
+        "initial_price_cents": 160000,
+        "price_reduction_percentage": 25,
+        "reduced_price?": true
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/laptop-hp-15-dw3113nw-opis",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "buy_now",
+        "title": "Laptop HP 15 dw3113nw, torba, opis.",
+        "source": null,
+        "inserted_at": "2026-05-24T12:48:53.436286Z",
+        "offer_id": "16a5ec71-40b9-49a9-8656-4d7c6c92c510",
+        "seller_id": "7e8b581c-4400-4b96-89b1-8760bca497ba",
+        "price_cents": 120000,
+        "updated_at": "2026-10-08T15:20:07.771202Z",
+        "slug": "laptop-hp-15-dw3113nw-opis",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "very_good",
+        "created_at": "2026-05-24T12:48:53.231612Z",
+        "brand": "HP",
+        "inventory_quantity": 1
+      }
+    },
+    {
+      "id": "5cbb9fbf-7b96-4761-a62d-76dc98dee507",
+      "type": "buy_now",
+      "title": "Macbook PRO 16.2 M4 PRO 14CPU/20GU 24GB RAM Czarny Apple Care 3 lata",
+      "slug": "macbook-pro-162-m4-pro-14cpu20gu-24gb-ram-czarny-apple-care-3-lata",
+      "city": "Kanie",
+      "price_cents": 1199900,
+      "condition": "brand_new",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1ef131/56a3148a49f3abf3fb26aab84436",
+      "seller_name": "Jeff_Scandal",
+      "bidders_count": null,
+      "price_negotiable": true,
+      "ending_at": null,
+      "smart": false,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [
+        {
+          "title": "STAN: NOWY",
+          "badge_type": "new",
+          "tooltip": "Ten przedmiot jest fabrycznie nowy, nigdy nie był używany."
+        }
+      ],
+      "seller_badges": [],
+      "prices": {
+        "price_cents": 1199900,
+        "initial_price_cents": 1199900,
+        "price_reduction_percentage": 0,
+        "reduced_price?": false
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/macbook-pro-162-m4-pro-14cpu20gu-24gb-ram-czarny-apple-care-3-lata",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "buy_now",
+        "title": "Macbook PRO 16.2 M4 PRO 14CPU/20GU 24GB RAM Czarny Apple Care 3 lata",
+        "source": null,
+        "inserted_at": "2026-10-27T15:11:45.712774Z",
+        "offer_id": "5cbb9fbf-7b96-4761-a62d-76dc98dee507",
+        "seller_id": "57efe896-ef61-4439-a6a0-6944aa79cf46",
+        "price_cents": 1199900,
+        "updated_at": "2026-10-27T15:11:46.448765Z",
+        "slug": "macbook-pro-162-m4-pro-14cpu20gu-24gb-ram-czarny-apple-care-3-lata",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "brand_new",
+        "created_at": "2026-10-27T15:11:45.396243Z",
+        "brand": "Apple",
+        "inventory_quantity": 1
+      }
+    },
+    {
+      "id": "13ef6b19-f4a9-41d9-85e4-cc24fd9f24fe",
+      "type": "buy_now",
+      "title": "Lenovo Yoga Slim 6 w bardzo dobrym stanie",
+      "slug": "lenovo-yoga-slim-6-w-bardzo-dobrym-stanie",
+      "city": "Warszawa",
+      "price_cents": 235000,
+      "condition": "brand_new",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1e6811/b97ba7df4a3781ff9c8ffacfdbcc",
+      "seller_name": "mlody_320",
+      "bidders_count": null,
+      "price_negotiable": false,
+      "ending_at": null,
+      "smart": true,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [
+        {
+          "title": "STAN: NOWY",
+          "badge_type": "new",
+          "tooltip": "Ten przedmiot jest fabrycznie nowy, nigdy nie był używany."
+        }
+      ],
+      "seller_badges": [],
+      "prices": {
+        "price_cents": 235000,
+        "initial_price_cents": 235000,
+        "price_reduction_percentage": 0,
+        "reduced_price?": false
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/lenovo-yoga-slim-6-w-bardzo-dobrym-stanie",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "buy_now",
+        "title": "Lenovo Yoga Slim 6 w bardzo dobrym stanie",
+        "source": null,
+        "inserted_at": "2026-11-20T10:59:15.408922Z",
+        "offer_id": "13ef6b19-f4a9-41d9-85e4-cc24fd9f24fe",
+        "seller_id": "7b79fd10-bc15-4972-b4c0-3b94449b0ad8",
+        "price_cents": 235000,
+        "updated_at": "2026-11-20T10:59:15.650516Z",
+        "slug": "lenovo-yoga-slim-6-w-bardzo-dobrym-stanie",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "brand_new",
+        "created_at": "2026-11-20T10:59:14.638796Z",
+        "brand": "Lenovo",
+        "inventory_quantity": 1
+      }
+    },
+    {
+      "id": "4f41fb82-4bbf-4ba7-8074-9e67bedd1070",
+      "type": "buy_now",
+      "title": "MSI Prestige 16 AI+ Mercedes-AMG | Ultra 9 | 32GB | 2TB | OLED",
+      "slug": "msi-prestige-16-ai-mercedesamg-or-ultra-9-or-32gb-or-2tb-or-oled",
+      "city": "Tarnów",
+      "price_cents": 584900,
+      "condition": "very_good",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1e4db8/2f40e9864394bcbeb91eaa61b001",
+      "seller_name": "rhezus23",
+      "bidders_count": null,
+      "price_negotiable": false,
+      "ending_at": null,
+      "smart": true,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [],
+      "seller_badges": [],
+      "prices": {
+        "price_cents": 584900,
+        "initial_price_cents": 639900,
+        "price_reduction_percentage": 8.595092983278638,
+        "reduced_price?": true
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/msi-prestige-16-ai-mercedesamg-or-ultra-9-or-32gb-or-2tb-or-oled",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "buy_now",
+        "title": "MSI Prestige 16 AI+ Mercedes-AMG | Ultra 9 | 32GB | 2TB | OLED",
+        "source": "offer",
+        "inserted_at": "2026-11-09T18:02:34.390981Z",
+        "offer_id": "4f41fb82-4bbf-4ba7-8074-9e67bedd1070",
+        "seller_id": "8bdd9565-7373-4d66-a753-fe47cb6bd583",
+        "price_cents": 584900,
+        "updated_at": "2026-11-17T09:24:57.577607Z",
+        "slug": "msi-prestige-16-ai-mercedesamg-or-ultra-9-or-32gb-or-2tb-or-oled",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "very_good",
+        "created_at": "2026-11-09T18:02:33.099328Z",
+        "brand": "MSI",
+        "inventory_quantity": 1
+      }
+    },
+    {
+      "id": "f0aa7f7e-7c05-4f44-8ded-825880be0d0d",
+      "type": "buy_now",
+      "title": "Lenovo Yoga slim 6i OLED/i5/16GB/512GB/Win11 srebrny ładowarka",
+      "slug": "lenovo-yoga-slim-6i-oledi516gb512gbwin11-srebrny",
+      "city": "Ciechanów",
+      "price_cents": 200000,
+      "condition": "visibly_used",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1eabe1/6c9fb7ed4260bb935e2608600d48",
+      "seller_name": "jester576",
+      "bidders_count": null,
+      "price_negotiable": false,
+      "ending_at": null,
+      "smart": true,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [
+        {
+          "title": "DOSTAWA 0 ZŁ",
+          "badge_type": "free_delivery",
+          "tooltip": "Kupując ten przedmiot nie płacisz za koszty wysyłki przy wyborze odpowiedniej opcji."
+        }
+      ],
+      "seller_badges": [],
+      "prices": {
+        "price_cents": 200000,
+        "initial_price_cents": 220000,
+        "price_reduction_percentage": 9.090909090909092,
+        "reduced_price?": true
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/lenovo-yoga-slim-6i-oledi516gb512gbwin11-srebrny",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "buy_now",
+        "title": "Lenovo Yoga slim 6i OLED/i5/16GB/512GB/Win11 srebrny ładowarka",
+        "source": null,
+        "inserted_at": "2026-11-16T19:30:30.284206Z",
+        "offer_id": "f0aa7f7e-7c05-4f44-8ded-825880be0d0d",
+        "seller_id": "0bba3435-3d0c-4c8d-9294-28bf96d013e7",
+        "price_cents": 200000,
+        "updated_at": "2026-11-17T14:53:51.373492Z",
+        "slug": "lenovo-yoga-slim-6i-oledi516gb512gbwin11-srebrny",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "visibly_used",
+        "created_at": "2026-11-16T19:30:30.110849Z",
+        "brand": null,
+        "inventory_quantity": 1
+      }
+    },
+    {
+      "id": "169dcedb-69c3-431c-93e6-b8687bb3a46f",
+      "type": "buy_now",
+      "title": "HP VICTUS 15 Ryzen 7-7445HS/24GB/1TB/Win11 RTX4050",
+      "slug": "hp-victus-15-ryzen-77445hs24gb1tbwin11-rtx4050",
+      "city": "Wieliczka",
+      "price_cents": 480000,
+      "condition": "very_good",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1eba6e/34fb3436473bad64930b00d3ca67",
+      "seller_name": "Client:56251902",
+      "bidders_count": null,
+      "price_negotiable": true,
+      "ending_at": null,
+      "smart": false,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [],
+      "seller_badges": [],
+      "prices": {
+        "price_cents": 480000,
+        "initial_price_cents": 480000,
+        "price_reduction_percentage": 0,
+        "reduced_price?": false
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/hp-victus-15-ryzen-77445hs24gb1tbwin11-rtx4050",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "buy_now",
+        "title": "HP VICTUS 15 Ryzen 7-7445HS/24GB/1TB/Win11 RTX4050",
+        "source": null,
+        "inserted_at": "2026-11-24T00:35:58.050717Z",
+        "offer_id": "169dcedb-69c3-431c-93e6-b8687bb3a46f",
+        "seller_id": "7f712221-20ce-48c4-9751-19cc7574584e",
+        "price_cents": 480000,
+        "updated_at": "2026-11-24T00:35:58.254047Z",
+        "slug": "hp-victus-15-ryzen-77445hs24gb1tbwin11-rtx4050",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "very_good",
+        "created_at": "2026-11-24T00:35:57.277776Z",
+        "brand": "HP",
+        "inventory_quantity": 1
+      }
+    },
+    {
+      "id": "fb41111c-2e6f-4f4f-a3a2-ac920e988e35",
+      "type": "buy_now",
+      "title": "Laptop Dell Latitude 5480 modem LTE Core i5-6300U SSD 8GB DDR4 Win11",
+      "slug": "laptop-dell-latitude-5480-modem-lte-core-i56300u-ssd-8gb-ddr4-win11",
+      "city": "Lubartów",
+      "price_cents": 39900,
+      "condition": "very_good",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1e2d78/dca0e7bb4a17829bf33b2f7069c2",
+      "seller_name": "marcin__czajka",
+      "bidders_count": null,
+      "price_negotiable": false,
+      "ending_at": null,
+      "smart": true,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [],
+      "seller_badges": [
+        {
+          "title": "Często sprzedaje",
+          "badge_type": "active_seller",
+          "tooltip": "Sprzedający w ciągu ostatnich 90 dni wystawił min. 6 ogłoszeń i sprzedał min. 3 przedmioty."
+        }
+      ],
+      "prices": {
+        "price_cents": 39900,
+        "initial_price_cents": 39900,
+        "price_reduction_percentage": 0,
+        "reduced_price?": false
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/laptop-dell-latitude-5480-modem-lte-core-i56300u-ssd-8gb-ddr4-win11",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "buy_now",
+        "title": "Laptop Dell Latitude 5480 modem LTE Core i5-6300U SSD 8GB DDR4 Win11",
+        "source": null,
+        "inserted_at": "2026-11-23T19:10:58.438016Z",
+        "offer_id": "fb41111c-2e6f-4f4f-a3a2-ac920e988e35",
+        "seller_id": "8c965c3a-2c1c-4f44-9f2e-3dba20157611",
+        "price_cents": 39900,
+        "updated_at": "2026-11-23T19:10:58.753354Z",
+        "slug": "laptop-dell-latitude-5480-modem-lte-core-i56300u-ssd-8gb-ddr4-win11",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "very_good",
+        "created_at": "2026-11-23T19:10:57.833453Z",
+        "brand": "Dell",
+        "inventory_quantity": 1
+      }
+    },
+    {
+      "id": "86dd4aaa-687a-4430-b4dc-f7e99fbd6666",
+      "type": "buy_now",
+      "title": "Laptop Asus ROG Strix GL553V, 16 GB RAM, SSD 250 GB + HDD 1TB",
+      "slug": "laptop-asus-rog-strix-gl553v-16-gb-ram-ssd-250-gb-hdd-1tb",
+      "city": "Warszawa",
+      "price_cents": 150000,
+      "condition": "very_good",
+      "photo_url": "https://a.allegroimg.com/s180x180b/1e36e6/50c71367404db950f19e564fa313",
+      "seller_name": "kidX",
+      "bidders_count": null,
+      "price_negotiable": true,
+      "ending_at": null,
+      "smart": false,
+      "is_moto": false,
+      "category_type": "regular",
+      "offer_badges": [],
+      "seller_badges": [],
+      "prices": {
+        "price_cents": 150000,
+        "initial_price_cents": 150000,
+        "price_reduction_percentage": 0,
+        "reduced_price?": false
+      },
+      "content_restrictions": "no_restrictions",
+      "offer_url": "https://allegrolokalnie.pl/oferta/laptop-asus-rog-strix-gl553v-16-gb-ram-ssd-250-gb-hdd-1tb",
+      "followed_by_current_user": false,
+      "analytics": {
+        "type": "buy_now",
+        "title": "Laptop Asus ROG Strix GL553V, 16 GB RAM, SSD 250 GB + HDD 1TB",
+        "source": null,
+        "inserted_at": "2026-11-23T08:12:37.199968Z",
+        "offer_id": "86dd4aaa-687a-4430-b4dc-f7e99fbd6666",
+        "seller_id": "0e31d655-9cae-431e-80a2-964f8ce2773d",
+        "price_cents": 150000,
+        "updated_at": "2026-11-23T08:12:37.805301Z",
+        "slug": "laptop-asus-rog-strix-gl553v-16-gb-ram-ssd-250-gb-hdd-1tb",
+        "category_path": [
+          "Elektronika",
+          "Komputery",
+          "Laptopy"
+        ],
+        "condition": "very_good",
+        "created_at": "2026-11-23T08:12:37.032995Z",
+        "brand": "ASUS",
+        "inventory_quantity": 1
+      }
+    }
+  ],
+  "similar_offers_listing_url": "https://allegrolokalnie.pl/oferty/podobne/acer-predator-gamingowy-od-1-zl"
+}

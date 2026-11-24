@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+docs/private/
+raw-0b/
+.tmp-*/
+.env
+.env.*
+auth.json
+*.tgz
+*.log
+.DS_Store

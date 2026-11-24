@@ -1,0 +1,126 @@
+{
+  "data": {
+    "listingCitiesSuggestions": [
+      {
+        "county": "Warszawa",
+        "name": "Warszawa",
+        "slug": "warszawa",
+        "state": "mazowieckie"
+      },
+      {
+        "county": "lubelski",
+        "name": "Warszawiaki",
+        "slug": "warszawiaki",
+        "state": "lubelskie"
+      },
+      {
+        "county": "piaseczyński",
+        "name": "Warszawianka",
+        "slug": "warszawianka",
+        "state": "mazowieckie"
+      },
+      {
+        "county": "otwocki",
+        "name": "Warszawice",
+        "slug": "warszawice",
+        "state": "mazowieckie"
+      },
+      {
+        "county": "rypiński",
+        "name": "Warszawka",
+        "slug": "warszawka-grf",
+        "state": "kujawsko-pomorskie"
+      },
+      {
+        "county": "jędrzejowski",
+        "name": "Warszawka",
+        "slug": "warszawka",
+        "state": "świętokrzyskie"
+      },
+      {
+        "county": "rypiński",
+        "name": "Warszawka-Kolonia",
+        "slug": "warszawka-kolonia",
+        "state": "kujawsko-pomorskie"
+      },
+      {
+        "county": "kaliski",
+        "name": "Warszew",
+        "slug": "warszew",
+        "state": "wielkopolskie"
+      },
+      {
+        "county": "zgierski",
+        "name": "Warszewice",
+        "slug": "warszewice",
+        "state": "łódzkie"
+      },
+      {
+        "county": "toruński",
+        "name": "Warszewice",
+        "slug": "warszewice-ss6",
+        "state": "kujawsko-pomorskie"
+      },
+      {
+        "county": "płocki",
+        "name": "Warszewka",
+        "slug": "warszewka",
+        "state": "mazowieckie"
+      },
+      {
+        "county": "rawicki",
+        "name": "Warszewko",
+        "slug": "warszewko",
+        "state": "wielkopolskie"
+      },
+      {
+        "county": "elbląski",
+        "name": "Warszewo",
+        "slug": "warszewo",
+        "state": "warmińsko-mazurskie"
+      },
+      {
+        "county": "bartoszycki",
+        "name": "Warszkajty",
+        "slug": "warszkajty",
+        "state": "warmińsko-mazurskie"
+      },
+      {
+        "county": "sławieński",
+        "name": "Warszkówko",
+        "slug": "warszkowko",
+        "state": "zachodniopomorskie"
+      },
+      {
+        "county": "wejherowski",
+        "name": "Warszkowo",
+        "slug": "warszkowo",
+        "state": "pomorskie"
+      },
+      {
+        "county": "sławieński",
+        "name": "Warszkowo",
+        "slug": "warszkowo-snq",
+        "state": "zachodniopomorskie"
+      },
+      {
+        "county": "wejherowski",
+        "name": "Warszkowo-Młyn",
+        "slug": "warszkowo-mlyn",
+        "state": "pomorskie"
+      },
+      {
+        "county": "starachowicki",
+        "name": "Warszówek",
+        "slug": "warszowek",
+        "state": "świętokrzyskie"
+      },
+      {
+        "county": "pszczyński",
+        "name": "Warszowice",
+        "slug": "warszowice",
+        "state": "śląskie"
+      }
+    ]
+  }
+}

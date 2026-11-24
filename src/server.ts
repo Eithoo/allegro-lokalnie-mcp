@@ -1,0 +1,176 @@
+/**
+ * @fileoverview Dependency injection container and composable MCP server factory
+ * for `allegro-lokalnie-mcp`.
+ *
+ * Exposes `4` zero-auth tools in `basic` mode or all `20` v1 tools in `full` mode,
+ * supporting `{ server?, toolPrefix?, toolMode?, ... }` multi-MCP composition with
+ * atomic Proxy rollback on registration collision.
+ */
+
+import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { LokalnieAdapter } from './adapters/lokalnie.js';
+import { AuthManager } from './auth/manager.js';
+import { AuthStorage } from './auth/storage.js';
+import { DEFAULT_DOMAIN, type LokalnieDomain } from './config/domains.js';
+import { resolveToolMode, type LokalnieToolMode } from './config/tool-mode.js';
+import { AuctionsService } from './features/auctions.js';
+import { FavoritesService } from './features/favorites.js';
+import {
+  LokalnieHttpClient,
+  type LokalnieHttpClientConfig,
+  type ProxyResolver,
+  type SessionRefreshProvider,
+} from './http/client.js';
+import { LokalnieError } from './http/errors.js';
+import { registerAuctionTools } from './tools/auctions.tools.js';
+import { registerAuthTools } from './tools/auth.tools.js';
+import { registerFavoritesTools } from './tools/favorites.tools.js';
+import { registerHealthTools } from './tools/health.tools.js';
+import { normalizeToolPrefix } from './tools/response.js';
+import { registerSearchTools } from './tools/search.tools.js';
+import { SERVER_VERSION } from './version.js';
+
+export { resolveToolMode, type LokalnieToolMode } from './config/tool-mode.js';
+
+export interface LokalnieMcpServerOptions {
+  httpClientConfig?: LokalnieHttpClientConfig;
+  httpClient?: LokalnieHttpClient;
+  authFilePath?: string;
+  authStorage?: AuthStorage;
+  authManager?: AuthManager;
+  adapter?: LokalnieAdapter;
+  auctionsService?: AuctionsService;
+  favoritesService?: FavoritesService;
+  defaultDomain?: LokalnieDomain;
+  toolMode?: LokalnieToolMode;
+  server?: McpServer;
+  toolPrefix?: string;
+  proxyUrl?: string;
+  proxyResolver?: ProxyResolver;
+  sessionRefreshProvider?: SessionRefreshProvider;
+}
+
+export interface LokalnieMcpServerContext {
+  readonly server: McpServer;
+  readonly toolMode: LokalnieToolMode;
+  readonly toolPrefix: string;
+  readonly httpClient: LokalnieHttpClient;
+  readonly authStorage: AuthStorage;
+  readonly authManager: AuthManager;
+  readonly adapter: LokalnieAdapter;
+  readonly auctionsService: AuctionsService;
+  readonly favoritesService: FavoritesService;
+  destroy(): void;
+}
+
+/**
+ * Instantiates a standalone `McpServer` or composes Allegro Lokalnie tools onto
+ * a host `options.server` with optional `toolPrefix` and atomic rollback.
+ */
+export function createLokalnieMcpServer(
+  options: LokalnieMcpServerOptions = {}
+): LokalnieMcpServerContext {
+  const toolMode = resolveToolMode(options.toolMode);
+  const toolPrefix = normalizeToolPrefix(options.toolPrefix);
+
+  if (options.server?.isConnected()) {
+    throw new LokalnieError(
+      'Cannot compose Allegro Lokalnie tools onto an McpServer that is already connected to a transport. Register tools before calling server.connect().',
+      'INVALID_PARAMETERS'
+    );
+  }
+
+  const ownsHttpClient = !options.httpClient;
+  const httpClient =
+    options.httpClient ??
+    new LokalnieHttpClient({
+      ...options.httpClientConfig,
+      ...(options.proxyUrl !== undefined ? { proxyUrl: options.proxyUrl } : {}),
+      ...(options.proxyResolver ? { proxyResolver: options.proxyResolver } : {}),
+      ...(options.sessionRefreshProvider
+        ? { sessionRefreshProvider: options.sessionRefreshProvider }
+        : {}),
+    });
+
+  const authStorage = options.authStorage ?? new AuthStorage(options.authFilePath);
+  const authManager = options.authManager ?? new AuthManager(httpClient, authStorage);
+  const adapter =
+    options.adapter ??
+    new LokalnieAdapter({
+      httpClient,
+      defaultDomain: options.defaultDomain ?? DEFAULT_DOMAIN,
+      authManager,
+    });
+  const auctionsService =
+    options.auctionsService ?? new AuctionsService({ adapter, httpClient, authManager });
+  const favoritesService =
+    options.favoritesService ?? new FavoritesService({ adapter, httpClient, authManager });
+
+  const server =
+    options.server ??
+    new McpServer({
+      name: 'allegro-lokalnie-mcp',
+      version: SERVER_VERSION,
+    });
+
+  const registeredHandles: RegisteredTool[] = [];
+  const registrationTarget = options.server
+    ? new Proxy(server, {
+        get(target, prop, receiver) {
+          if (prop === 'registerTool') {
+            return ((...args: unknown[]) => {
+              const handle = (target.registerTool as (...a: unknown[]) => RegisteredTool)(...args);
+              registeredHandles.push(handle);
+              return handle;
+            }) as McpServer['registerTool'];
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      })
+    : server;
+
+  try {
+    if (toolMode === 'basic') {
+      // 4 zero-auth monitoring tools: search_listings_basic, get_listing_details,
+      // discover_ending_auctions, get_bidding_status
+      registerSearchTools(registrationTarget, adapter, { mode: 'basic', toolPrefix });
+      registerAuctionTools(registrationTarget, auctionsService, { mode: 'basic', toolPrefix });
+    } else {
+      // 20 full v1 tools: 1 health + 6 search/browse + 4 auth + 5 favorites + 4 auctions
+      registerHealthTools(registrationTarget, { httpClient, authStorage, toolMode }, { toolPrefix });
+      registerSearchTools(registrationTarget, adapter, { mode: 'full', toolPrefix });
+      registerAuthTools(registrationTarget, authManager, { toolPrefix });
+      registerFavoritesTools(registrationTarget, favoritesService, { toolPrefix });
+      registerAuctionTools(registrationTarget, auctionsService, { mode: 'full', toolPrefix });
+    }
+  } catch (error) {
+    try {
+      for (let i = registeredHandles.length - 1; i >= 0; i--) {
+        registeredHandles[i]!.remove();
+      }
+    } finally {
+      if (ownsHttpClient) {
+        httpClient.destroy();
+      }
+    }
+    throw error;
+  }
+
+  return {
+    server,
+    toolMode,
+    toolPrefix,
+    httpClient,
+    authStorage,
+    authManager,
+    adapter,
+    auctionsService,
+    favoritesService,
+    destroy: () => {
+      if (ownsHttpClient) {
+        httpClient.destroy();
+      }
+    },
+  };
+}

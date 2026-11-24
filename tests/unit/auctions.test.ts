@@ -1,0 +1,382 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LokalnieAdapter } from '../../src/adapters/lokalnie.js';
+import { AuthManager } from '../../src/auth/manager.js';
+import { AuthStorage } from '../../src/auth/storage.js';
+import { AuctionsService } from '../../src/features/auctions.js';
+import { LokalnieHttpClient, type HttpRequester } from '../../src/http/client.js';
+import { LokalnieAuthError, LokalnieError, LokalnieWafError } from '../../src/http/errors.js';
+import { registerAuctionTools } from '../../src/tools/auctions.tools.js';
+
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const FIXTURES_DIR = path.join(ROOT_DIR, 'tests', 'fixtures');
+
+async function readFixture(name: string): Promise<string> {
+  return fs.readFile(path.join(FIXTURES_DIR, name), 'utf-8');
+}
+
+describe('Milestone 4 — AuctionsService, Bidding Guardrails & Account Parsers', () => {
+  const originalEnv = { ...process.env };
+  const createdClients: LokalnieHttpClient[] = [];
+  let tempDir: string;
+
+  const createService = async (
+    requester: HttpRequester,
+    fixedNowMs: number = Date.parse('2026-11-29T21:00:00Z')
+  ) => {
+    tempDir = await fs.mkdtemp(path.join(ROOT_DIR, '.tmp-auctions-'));
+    const http = new LokalnieHttpClient({
+      requester,
+      baseRetryDelayMs: 0,
+      minRequestIntervalMs: 0,
+    });
+    createdClients.push(http);
+    const storage = new AuthStorage(path.join(tempDir, 'auth.json'));
+    const auth = new AuthManager(http, storage);
+    const adapter = new LokalnieAdapter({ httpClient: http, authManager: auth });
+    const service = new AuctionsService({
+      adapter,
+      httpClient: http,
+      authManager: auth,
+      now: () => fixedNowMs,
+    });
+    return { http, storage, auth, adapter, service };
+  };
+
+  beforeEach(() => {
+    delete process.env.LOKALNIE_SESSION_COOKIE;
+    delete process.env.LOKALNIE_ALLOW_LIVE_BIDDING;
+    delete process.env.LOKALNIE_MAX_BID_PLN;
+  });
+
+  afterEach(async () => {
+    process.env = { ...originalEnv };
+    while (createdClients.length > 0) {
+      createdClients.pop()?.destroy();
+    }
+    if (tempDir) {
+      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('discovers ending auctions sorted ascending and drops already-ended auctions cleanly', async () => {
+    const gpuHtml = await readFixture('oferty-gpus-auctions.html');
+    const requester = vi.fn<HttpRequester>().mockResolvedValue({
+      statusCode: 200,
+      headers: {},
+      body: gpuHtml,
+    });
+
+    // Fix clock near first fixture ending times (Nov 29, 2026 ~21:30Z -> within 120 mins)
+    const nowMs = Date.parse('2026-11-29T20:00:00.000Z');
+    const { service } = await createService(requester, nowMs);
+
+    const res = await service.discoverEndingAuctions({
+      category: 'gpus',
+      maxMinutesLeft: 180,
+      maxPages: 1,
+      limit: 10,
+    });
+
+    expect(res.pagesSwept).toBe(1);
+    expect(res.totalScanned).toBe(60);
+    expect(res.listings.length).toBeGreaterThan(0);
+    for (const item of res.listings) {
+      expect(item.endingInSeconds).toBeGreaterThan(0);
+      expect(item.endingInSeconds).toBeLessThanOrEqual(180 * 60);
+    }
+    const seconds = res.listings.map((l) => l.endingInSeconds!);
+    expect(seconds).toEqual([...seconds].sort((a, b) => a - b));
+  });
+
+  it('works zero-auth for getBiddingStatus via SSR fallback and upgrades when authenticated', async () => {
+    const anonOffer = await readFixture('oferta-auction-active.html');
+    const authedOffer = await readFixture('oferta-auction-authed.html');
+    const biddingApiJson = await readFixture('api-bidding-active.json');
+    const buyNowOffer = await readFixture('oferta-buy-now.html');
+    const kontoObs = await readFixture('konto-obserwowane.html');
+
+    let isAuthed = false;
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/konto/oferty/obserwowane')) {
+        return { statusCode: 200, headers: {}, body: kontoObs };
+      }
+      if (url.includes('/oferta/acer-predator')) {
+        return { statusCode: 200, headers: {}, body: isAuthed ? authedOffer : anonOffer };
+      }
+      if (url.includes('/oferta/lenovo-thinkpad')) {
+        return { statusCode: 200, headers: {}, body: buyNowOffer };
+      }
+      if (url.includes('/api/offers/biddings/')) {
+        return { statusCode: 200, headers: {}, body: biddingApiJson };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const { service, auth } = await createService(requester, Date.parse('2026-11-29T14:00:00Z'));
+
+    // 1. Anonymous SSR fallback
+    const anonStatus = await service.getBiddingStatus('acer-predator-gamingowy-od-1-zl');
+    expect(anonStatus.source).toBe('anonymous_ssr');
+    expect(anonStatus.biddersCount).toBe(2);
+    expect(anonStatus.bidsCount).toBe(2);
+    expect(anonStatus.minimalNextBidCents).toBe(anonStatus.currentPriceCents + 100);
+
+    // 2. Non-bidding offer guard (never hits /api/offers/biddings/...)
+    await expect(
+      service.getBiddingStatus('lenovo-thinkpad-t450s-14-hd-i55200u-12gb-ram-sd-256gb')
+    ).rejects.toThrow(LokalnieError);
+
+    // 3. Authenticated upgrade
+    isAuthed = true;
+    await auth.completeLogin('_ui_key=SFMyNTY.authed.token', 'allegrolokalnie.pl');
+    const authedStatus = await service.getBiddingStatus('acer-predator-gamingowy-od-1-zl');
+    expect(authedStatus.source).toBe('authenticated_api');
+    expect(authedStatus.currentPriceCents).toBe(1000);
+    expect(authedStatus.minimalNextBidCents).toBe(1100);
+    expect(authedStatus.isWinning).toBe(false);
+  });
+
+  it('enforces all 6 place_bid guardrails, idempotency_key deduplication, and WAF propagation', async () => {
+    const authedOffer = await readFixture('oferta-auction-authed.html');
+    const biddingApiJson = await readFixture('api-bidding-active.json');
+    const kontoObs = await readFixture('konto-obserwowane.html');
+
+    let putCalls = 0;
+    let simulateWaf = false;
+    let leaderIdOverride = '9d93b356-a784-4bf8-bdd0-1dd2379fd669';
+
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (simulateWaf) {
+        return { statusCode: 429, headers: {}, body: 'allegrocaptcha challenge' };
+      }
+      if (url.includes('/konto/oferty/obserwowane')) {
+        return { statusCode: 200, headers: {}, body: kontoObs };
+      }
+      if (url.includes('/oferta/')) {
+        return { statusCode: 200, headers: {}, body: authedOffer };
+      }
+      if (url.includes('/api/offers/biddings/')) {
+        if (opts.method === 'PUT') {
+          putCalls += 1;
+          return { statusCode: 200, headers: {}, body: JSON.stringify({ ok: true }) };
+        }
+        const parsed = JSON.parse(biddingApiJson) as Record<string, unknown>;
+        parsed.leader_id = leaderIdOverride;
+        return { statusCode: 200, headers: {}, body: JSON.stringify(parsed) };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const nowMs = Date.parse('2026-11-29T14:00:00Z');
+    const { service, auth } = await createService(requester, nowMs);
+
+    // Unauthenticated rejected
+    await expect(
+      service.placeBid({ listingId: 'kart-graf-sapphire', maxPriceLimitPln: 20 })
+    ).rejects.toThrow(LokalnieAuthError);
+
+    await auth.completeLogin('_ui_key=SFMyNTY.valid.tok', 'allegrolokalnie.pl');
+
+    // Layer 1: >2 decimals rejected
+    await expect(
+      service.placeBid({ listingId: 'kart-graf-sapphire', maxPriceLimitPln: 20.123 })
+    ).rejects.toThrow(/decimal places/i);
+
+    // Layer 4: skip_if_winning skips cleanly without PUT
+    leaderIdOverride = '00000000-0000-0000-0000-000000000001'; // matches konto-obserwowane userId
+    const skipped = await service.placeBid({
+      listingId: 'kart-graf-sapphire',
+      maxPriceLimitPln: 50,
+    });
+    expect(skipped.placed).toBe(false);
+    expect(skipped.skippedReason).toBe('already_winning');
+    expect(putCalls).toBe(0);
+
+    // Outbid -> proceeds to ceiling / dry_run checks
+    leaderIdOverride = 'other-leader';
+
+    // Layer 5a: BID_EXCEEDS_LIMIT (min bid is 11 PLN, limit 10.50 PLN)
+    await expect(
+      service.placeBid({ listingId: 'kart-graf-sapphire', maxPriceLimitPln: 10.5 })
+    ).rejects.toThrow(/max_price_limit_pln/i);
+
+    // Layer 5b: LOKALNIE_MAX_BID_PLN server ceiling
+    process.env.LOKALNIE_MAX_BID_PLN = '10';
+    await expect(
+      service.placeBid({ listingId: 'kart-graf-sapphire', maxPriceLimitPln: 50 })
+    ).rejects.toThrow(/LOKALNIE_MAX_BID_PLN/i);
+    process.env.LOKALNIE_MAX_BID_PLN = '100';
+
+    // Layer 6a: dry_run=true default does NOT call PUT even when LOKALNIE_ALLOW_LIVE_BIDDING is unset
+    const dryRes = await service.placeBid({
+      listingId: 'kart-graf-sapphire',
+      maxPriceLimitPln: 50,
+    });
+    expect(dryRes.dryRun).toBe(true);
+    expect(dryRes.placed).toBe(false);
+    expect(dryRes.bidAmountCents).toBe(1100);
+    expect(putCalls).toBe(0);
+
+    // Layer 6b: dry_run=false blocked when LOKALNIE_ALLOW_LIVE_BIDDING !== 'true'
+    await expect(
+      service.placeBid({ listingId: 'kart-graf-sapphire', maxPriceLimitPln: 50, dryRun: false })
+    ).rejects.toThrow(/LOKALNIE_ALLOW_LIVE_BIDDING/i);
+    expect(putCalls).toBe(0);
+
+    // Layer 6c: live PUT succeeds once and idempotency_key deduplicates repeats
+    process.env.LOKALNIE_ALLOW_LIVE_BIDDING = 'true';
+    const live1 = await service.placeBid({
+      listingId: 'kart-graf-sapphire',
+      maxPriceLimitPln: 50,
+      dryRun: false,
+      idempotencyKey: 'snipe-key-1',
+    });
+    expect(live1.placed).toBe(true);
+    expect(putCalls).toBe(1);
+
+    const live2 = await service.placeBid({
+      listingId: 'kart-graf-sapphire',
+      maxPriceLimitPln: 50,
+      dryRun: false,
+      idempotencyKey: 'snipe-key-1',
+    });
+    expect(live2.deduplicated).toBe(true);
+    expect(putCalls).toBe(1);
+
+    // WAF errors always propagate
+    simulateWaf = true;
+    await expect(service.getBiddingStatus('kart-graf-sapphire')).rejects.toThrow(LokalnieWafError);
+  });
+
+  it('lists active & won bids via konto fixtures and exposes 2 basic / 4 full auction tools', async () => {
+    const licytujeHtml = await readFixture('konto-licytuje.html');
+    const kupioneHtml = await readFixture('konto-kupione.html');
+    const kontoObs = await readFixture('konto-obserwowane.html');
+
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/konto/oferty/obserwowane')) {
+        return { statusCode: 200, headers: {}, body: kontoObs };
+      }
+      if (url.includes('/konto/oferty/licytuje')) {
+        return { statusCode: 200, headers: {}, body: licytujeHtml };
+      }
+      if (url.includes('/konto/oferty/kupione')) {
+        return { statusCode: 200, headers: {}, body: kupioneHtml };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const { service, auth } = await createService(requester);
+    await auth.completeLogin('_ui_key=SFMyNTY.valid.tok', 'allegrolokalnie.pl');
+
+    const basicServer = new McpServer({ name: 'a-basic', version: '0.1.0' });
+    registerAuctionTools(basicServer, service, { mode: 'basic' });
+    const [bc, bs] = InMemoryTransport.createLinkedPair();
+    const bClient = new Client({ name: 'bc', version: '0.1.0' });
+    await Promise.all([basicServer.connect(bs), bClient.connect(bc)]);
+    try {
+      const bTools = await bClient.listTools();
+      expect(bTools.tools.map((t) => t.name).sort()).toEqual([
+        'discover_ending_auctions',
+        'get_bidding_status',
+      ]);
+    } finally {
+      await bClient.close().catch(() => undefined);
+      await basicServer.close().catch(() => undefined);
+    }
+
+    const fullServer = new McpServer({ name: 'a-full', version: '0.1.0' });
+    registerAuctionTools(fullServer, service, { mode: 'full', toolPrefix: 'al_' });
+    const [fc, fsT] = InMemoryTransport.createLinkedPair();
+    const fClient = new Client({ name: 'fc', version: '0.1.0' });
+    await Promise.all([fullServer.connect(fsT), fClient.connect(fc)]);
+    try {
+      const fTools = await fClient.listTools();
+      expect(fTools.tools.map((t) => t.name).sort()).toEqual([
+        'al_discover_ending_auctions',
+        'al_get_bidding_status',
+        'al_list_my_bids',
+        'al_place_bid',
+      ]);
+
+      const myBidsRes = await fClient.callTool({ name: 'al_list_my_bids', arguments: {} });
+      const parsedBids = JSON.parse((myBidsRes.content as Array<{ text: string }>)[0]!.text) as {
+        returnedCount: number;
+        bids: Array<{ status: string }>;
+      };
+      expect(parsedBids.returnedCount).toBeGreaterThan(0);
+      expect(parsedBids.bids[0]?.status).toBe('won');
+    } finally {
+      await fClient.close().catch(() => undefined);
+      await fullServer.close().catch(() => undefined);
+    }
+  });
+
+  it('hydrates cold-start LOKALNIE_SESSION_COOKIE in getBiddingStatus and parses active bids & 0-bid increments', async () => {
+    const authedOffer = await readFixture('oferta-auction-authed.html');
+    const zeroBidApi = await readFixture('api-bidding-zero-bids.json');
+    const kontoObs = await readFixture('konto-obserwowane.html');
+
+    process.env.LOKALNIE_SESSION_COOKIE = '_ui_key=SFMyNTY.coldstart.tok';
+    const seenAuthHeaders: string[] = [];
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      const headers = opts.headers as Record<string, string> | undefined;
+      if (url.includes('/konto/oferty/obserwowane')) {
+        return { statusCode: 200, headers: {}, body: kontoObs };
+      }
+      if (url.includes('/oferta/')) {
+        return { statusCode: 200, headers: {}, body: authedOffer };
+      }
+      if (url.includes('/api/offers/biddings/')) {
+        seenAuthHeaders.push(headers?.Cookie ?? '');
+        const zeroParsed = JSON.parse(zeroBidApi) as Record<string, unknown>;
+        return { statusCode: 200, headers: {}, body: JSON.stringify(zeroParsed) };
+      }
+      if (url.includes('/konto/oferty/licytuje')) {
+        return {
+          statusCode: 200,
+          headers: {},
+          body: `
+            <html data-config='{"current_user":{"id":"00000000-0000-0000-0000-000000000001"}}'>
+              <body>
+                <div data-testid="my-offers-list">
+                  <article data-offer-id="offer-xyz">
+                    <a href="/oferta/rtx-3060-test">RTX 3060 Test</a>
+                    <span class="ml-offer-price">850 zł</span>
+                    <span>Wygrywasz licytację</span>
+                  </article>
+                </div>
+              </body>
+            </html>
+          `,
+        };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const { service } = await createService(requester, Date.parse('2026-11-29T14:00:00Z'));
+    const status = await service.getBiddingStatus('rtx-3060-test');
+    expect(status.source).toBe('authenticated_api');
+    expect(seenAuthHeaders[0]).toContain('coldstart.tok');
+    // leader_id is null on known user -> explicitly false (not null)
+    expect(status.isWinning).toBe(false);
+
+    const activeBids = await service.listMyBids({ includeWon: false });
+    expect(activeBids.bids).toHaveLength(1);
+    expect(activeBids.bids[0]).toMatchObject({
+      offerId: 'offer-xyz',
+      status: 'winning',
+      pricePln: 850,
+    });
+  });
+});
