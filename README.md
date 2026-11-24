@@ -116,7 +116,7 @@ Live spending actions are protected by 6 independent safety layers (`dry_run` de
 
 ---
 
-## 🪙 Context Window & Live E2E Token Footprint
+## 📊 Context Window & Live E2E Token Footprint
 
 Measured directly against live `allegrolokalnie.pl` (`dist/index.js`, `Node v24.18.0`):
 
