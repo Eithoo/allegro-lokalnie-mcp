@@ -229,7 +229,8 @@ export function maskProxyUrl(rawUrl: string): string {
 }
 
 /**
- * Redacts proxy passwords, session cookies (`_ui_key`), `SFMyNTY` tokens, and CSRF tokens.
+ * Redacts proxy passwords, session cookies (`_ui_key`, `wdctx`, `_cmuid`),
+ * `Cookie`/`Set-Cookie` headers, `SFMyNTY` tokens, and CSRF tokens.
  */
 export function redactSensitiveText(text: string, proxyUrl?: string): string {
   let sanitized = text;
@@ -263,7 +264,9 @@ export function redactSensitiveText(text: string, proxyUrl?: string): string {
 
   return sanitized
     .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^/\s@]+)@/gi, '$1:***@')
-    .replace(/(_ui_key=)[^;\s"']+/gi, '$1***')
+    .replace(/\b(set-cookie|cookie)\s*:\s*[^\r\n]+/gi, '$1: ***')
+    .replace(/(_ui_key=|wdctx=|_cmuid=)[^;\s"']+/gi, '$1***')
+    .replace(/"(_ui_key|wdctx|_cmuid)"\s*:\s*"[^"]*"/gi, '"$1":"***"')
     .replace(/(x-csrf-token|csrf-token|_csrf_token)(["']?\s*[:=]\s*["']?)([^;\s"',}]+)/gi, '$1$2***')
     .replace(/SFMyNTY\.[A-Za-z0-9_+=/.-]+/g, 'SFMyNTY.***');
 }

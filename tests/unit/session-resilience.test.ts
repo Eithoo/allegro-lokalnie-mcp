@@ -1,0 +1,1509 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LokalnieAdapter } from '../../src/adapters/lokalnie.js';
+import {
+  SessionAlertNotifier,
+  validateAlertWebhookUrl,
+} from '../../src/auth/alerts.js';
+import { AuthManager, MAX_TIMER_MS, MIN_KEEPALIVE_INTERVAL_MS } from '../../src/auth/manager.js';
+import {
+  createDefaultRefreshProviderFromEnv,
+  ExecFileSessionRefreshProvider,
+  MAX_REFRESH_TIMEOUT_MS,
+  parseRefreshCommandSpec,
+  type ExecFileExecutor,
+} from '../../src/auth/refresh-providers.js';
+import { AuthStorage, DEFAULT_SESSION_TTL_MS } from '../../src/auth/storage.js';
+import { AuctionsService } from '../../src/features/auctions.js';
+import { FavoritesService } from '../../src/features/favorites.js';
+import {
+  LokalnieHttpClient,
+  type HttpRequester,
+  type SessionRefreshProvider,
+} from '../../src/http/client.js';
+import { LokalnieApiError, LokalnieAuthError, LokalnieError } from '../../src/http/errors.js';
+
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const FIXTURES_DIR = path.join(ROOT_DIR, 'tests', 'fixtures');
+
+async function readFixture(name: string): Promise<string> {
+  return fs.readFile(path.join(FIXTURES_DIR, name), 'utf-8');
+}
+
+async function ensureDistinctMtime(filePath: string, previousMtimeMs: number | undefined): Promise<void> {
+  if (previousMtimeMs === undefined) {
+    return;
+  }
+  const stat = await fs.stat(filePath);
+  if (stat.mtimeMs <= previousMtimeMs) {
+    const bumpedSec = (previousMtimeMs + 2_000) / 1000;
+    await fs.utimes(filePath, bumpedSec, bumpedSec);
+  }
+}
+
+describe('Session Resilience — Passive Write-Back, mtime Reload, Single-Flight Recovery, Breakers, Alerts & Keep-Alive', () => {
+  let tempDir: string;
+  let authPath: string;
+  const originalEnv = { ...process.env };
+  const clients: LokalnieHttpClient[] = [];
+  const managers: AuthManager[] = [];
+
+  const createClient = (
+    requester?: HttpRequester,
+    extra: Record<string, unknown> = {}
+  ): LokalnieHttpClient => {
+    const client = new LokalnieHttpClient({
+      requester,
+      baseRetryDelayMs: 0,
+      minRequestIntervalMs: 0,
+      ...extra,
+    });
+    clients.push(client);
+    return client;
+  };
+
+  const createManager = (
+    httpClient: LokalnieHttpClient,
+    storageOrOptions?: AuthStorage | ConstructorParameters<typeof AuthManager>[1]
+  ): AuthManager => {
+    const manager = new AuthManager(httpClient, storageOrOptions);
+    managers.push(manager);
+    return manager;
+  };
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalnie-resilience-'));
+    authPath = path.join(tempDir, 'auth.json');
+    delete process.env.LOKALNIE_SESSION_COOKIE;
+    delete process.env.LOKALNIE_AUTH_PATH;
+    delete process.env.LOKALNIE_AUTH_REFRESH_CMD;
+    delete process.env.LOKALNIE_AUTH_REFRESH_TIMEOUT_MS;
+    delete process.env.LOKALNIE_AUTH_REFRESH_COOLDOWN_MS;
+    delete process.env.LOKALNIE_ALERT_WEBHOOK_URL;
+    delete process.env.LOKALNIE_EXPIRY_ALERT_HOURS;
+    delete process.env.LOKALNIE_KEEPALIVE_INTERVAL_MS;
+    delete process.env.LOKALNIE_ALLOW_LIVE_BIDDING;
+    delete process.env.LOKALNIE_MAX_BID_PLN;
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    process.env = { ...originalEnv };
+    while (managers.length > 0) {
+      managers.pop()?.stopKeepAlive();
+    }
+    while (clients.length > 0) {
+      clients.pop()?.destroy();
+    }
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  });
+
+  describe('1. Passive Set-Cookie Write-Back', () => {
+    it('does not persist anonymous Set-Cookie headers (_ui_key, _cmuid, wdctx) into auth.json', async () => {
+      const anonHtml = await readFixture('oferty-gpus-auctions.html');
+      const requester = vi.fn<HttpRequester>().mockResolvedValue({
+        statusCode: 200,
+        headers: {
+          'set-cookie': [
+            '_ui_key=SFMyNTY.anonymous.cookie; Path=/; HttpOnly',
+            '_cmuid=anon-cmuid-1; Path=/',
+            'wdctx=anon-wdctx-1; Path=/',
+          ],
+        },
+        body: anonHtml,
+      });
+
+      const http = createClient(requester);
+      const storage = new AuthStorage(authPath);
+      const manager = createManager(http, storage);
+
+      await http.requestText({
+        url: 'https://allegrolokalnie.pl/oferty',
+        method: 'GET',
+        domain: 'allegrolokalnie.pl',
+      });
+
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        'SFMyNTY.anonymous.cookie'
+      );
+      expect(await storage.getSession('allegrolokalnie.pl')).toBeUndefined();
+      expect(await manager.isAuthenticatedHint('allegrolokalnie.pl')).toBe(false);
+      await expect(fs.stat(authPath)).rejects.toThrow();
+    });
+
+    it('writes rotated wdctx and _cmuid to auth.json and updates verifiedAt while preserving original expiresAt', async () => {
+      const authedHtml = await readFixture('konto-obserwowane.html');
+      const requester = vi.fn<HttpRequester>().mockResolvedValue({
+        statusCode: 200,
+        headers: {
+          'set-cookie': [
+            'wdctx=wdctx_rotated_v2; Path=/',
+            '_cmuid=cmuid_rotated_v2; Path=/',
+          ],
+        },
+        body: authedHtml,
+      });
+
+      const http = createClient(requester);
+      const storage = new AuthStorage(authPath);
+      const now = Date.now();
+      const originalObtainedAt = now - 120_000;
+      const originalVerifiedAt = now - 120_000;
+      const originalExpiresAt = now + 10 * 24 * 60 * 60 * 1000;
+
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: {
+          _ui_key: 'SFMyNTY.steady.token',
+          _cmuid: 'cmuid_v1',
+          wdctx: 'wdctx_v1',
+        },
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: originalObtainedAt,
+        verifiedAt: originalVerifiedAt,
+        expiresAt: originalExpiresAt,
+      });
+
+      const manager = createManager(http, storage);
+      await manager.ensureAuthenticatedSession('allegrolokalnie.pl');
+
+      await http.requestText({
+        url: 'https://allegrolokalnie.pl/oferty',
+        method: 'GET',
+        domain: 'allegrolokalnie.pl',
+      });
+
+      const updated = await storage.getSession('allegrolokalnie.pl');
+      expect(updated).toBeDefined();
+      expect(updated?.cookies._ui_key).toBe('SFMyNTY.steady.token');
+      expect(updated?.cookies.wdctx).toBe('wdctx_rotated_v2');
+      expect(updated?.cookies._cmuid).toBe('cmuid_rotated_v2');
+      expect(updated?.verifiedAt).toBeGreaterThan(originalVerifiedAt);
+      expect(updated?.expiresAt).toBe(originalExpiresAt);
+
+      // Re-applying identical cookie values is a no-op
+      const noOpResult = await storage.updateSessionCookies('allegrolokalnie.pl', {
+        _ui_key: 'SFMyNTY.steady.token',
+        _cmuid: 'cmuid_rotated_v2',
+        wdctx: 'wdctx_rotated_v2',
+      });
+      expect(noOpResult).toEqual({ updated: false, uiKeyRotated: false });
+    });
+
+    it('slides expiresAt forward by ~30 days (uiKeyRotated: true) when authenticated GET receives a new _ui_key', async () => {
+      const authedHtml = await readFixture('konto-obserwowane.html');
+      const requester = vi.fn<HttpRequester>().mockResolvedValue({
+        statusCode: 200,
+        headers: {
+          'set-cookie': ['_ui_key=SFMyNTY.rotated.new_key; Path=/; HttpOnly'],
+        },
+        body: authedHtml,
+      });
+
+      const http = createClient(requester);
+      const storage = new AuthStorage(authPath);
+      const now = Date.now();
+      const originalExpiresAt = now + 5 * 24 * 60 * 60 * 1000;
+
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: {
+          _ui_key: 'SFMyNTY.initial.key',
+          wdctx: 'wdctx_v1',
+        },
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: now - 60_000,
+        verifiedAt: now - 60_000,
+        expiresAt: originalExpiresAt,
+      });
+
+      const manager = createManager(http, storage);
+      await manager.ensureAuthenticatedSession('allegrolokalnie.pl');
+
+      const beforeRequest = Date.now();
+      await http.requestText({
+        url: 'https://allegrolokalnie.pl/oferty',
+        method: 'GET',
+        domain: 'allegrolokalnie.pl',
+      });
+      const afterRequest = Date.now();
+
+      const updated = await storage.getSession('allegrolokalnie.pl');
+      expect(updated?.cookies._ui_key).toBe('SFMyNTY.rotated.new_key');
+      expect(updated?.expiresAt).toBeGreaterThan(originalExpiresAt);
+      expect(updated?.expiresAt).toBeGreaterThanOrEqual(beforeRequest + DEFAULT_SESSION_TTL_MS - 1_000);
+      expect(updated?.expiresAt).toBeLessThanOrEqual(afterRequest + DEFAULT_SESSION_TTL_MS + 1_000);
+
+      // Direct AuthStorage check confirms uiKeyRotated flag
+      const directResult = await storage.updateSessionCookies('allegrolokalnie.pl', {
+        _ui_key: 'SFMyNTY.rotated.third_key',
+      });
+      expect(directResult).toEqual({ updated: true, uiKeyRotated: true });
+    });
+
+    it('keeps original _ui_key and expiresAt untouched on anonymous 200 HTML, HTTP 302 -> /logowanie, and HTTP 401 responses', async () => {
+      const anonHtml = await readFixture('oferty-gpus-auctions.html');
+      const now = Date.now();
+      const originalExpiresAt = now + 7 * 24 * 60 * 60 * 1000;
+      const originalUiKey = 'SFMyNTY.original.trusted_key';
+
+      const requester = vi
+        .fn<HttpRequester>()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {
+            'set-cookie': ['_ui_key=ANON_EVIL; Path=/; HttpOnly', 'wdctx=ANON_WDCTX; Path=/'],
+          },
+          body: anonHtml,
+        })
+        .mockResolvedValueOnce({
+          statusCode: 302,
+          headers: {
+            location: 'https://allegrolokalnie.pl/logowanie',
+            'set-cookie': ['_ui_key=ANON_EVIL; Path=/; HttpOnly'],
+          },
+          body: '',
+        })
+        .mockResolvedValueOnce({
+          statusCode: 401,
+          headers: {
+            'set-cookie': ['_ui_key=ANON_EVIL; Path=/; HttpOnly'],
+          },
+          body: 'Unauthorized',
+        });
+
+      const http = createClient(requester);
+      const storage = new AuthStorage(authPath);
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: {
+          _ui_key: originalUiKey,
+          wdctx: 'wdctx_original',
+        },
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: now - 60_000,
+        verifiedAt: now - 60_000,
+        expiresAt: originalExpiresAt,
+      });
+
+      const manager = createManager(http, storage);
+      await manager.ensureAuthenticatedSession('allegrolokalnie.pl');
+
+      // 1. HTTP 200 with anonymous current_user: {} HTML + Set-Cookie: _ui_key=ANON_EVIL
+      await http.requestText({
+        url: 'https://allegrolokalnie.pl/oferty',
+        method: 'GET',
+        domain: 'allegrolokalnie.pl',
+      });
+      let persisted = await storage.getSession('allegrolokalnie.pl');
+      expect(persisted?.cookies._ui_key).toBe(originalUiKey);
+      expect(persisted?.cookies.wdctx).toBe('wdctx_original');
+      expect(persisted?.expiresAt).toBe(originalExpiresAt);
+
+      // Re-hydrate authenticated user tracking before testing 302 / 401
+      await manager.ensureAuthenticatedSession('allegrolokalnie.pl');
+
+      // 2. HTTP 302 -> /logowanie with Set-Cookie: _ui_key=ANON_EVIL
+      const redirectRes = await http.requestText({
+        url: 'https://allegrolokalnie.pl/konto/oferty/obserwowane',
+        method: 'GET',
+        domain: 'allegrolokalnie.pl',
+        followRedirect: false,
+        allowRedirectResponse: true,
+      });
+      expect(redirectRes.statusCode).toBe(302);
+      persisted = await storage.getSession('allegrolokalnie.pl');
+      expect(persisted?.cookies._ui_key).toBe(originalUiKey);
+      expect(persisted?.expiresAt).toBe(originalExpiresAt);
+
+      // 3. HTTP 401 with Set-Cookie: _ui_key=ANON_EVIL
+      await expect(
+        http.requestText({
+          url: 'https://allegrolokalnie.pl/mobile_api',
+          method: 'POST',
+          domain: 'allegrolokalnie.pl',
+          json: { query: 'test' },
+        })
+      ).rejects.toThrow(LokalnieApiError);
+      persisted = await storage.getSession('allegrolokalnie.pl');
+      expect(persisted?.cookies._ui_key).toBe(originalUiKey);
+      expect(persisted?.expiresAt).toBe(originalExpiresAt);
+    });
+
+    it('does not overwrite _ui_key or extend expiresAt on JSON API 200 OK responses while allowing wdctx rotation', async () => {
+      const now = Date.now();
+      const originalExpiresAt = now + 5 * 24 * 60 * 60 * 1000;
+      const originalUiKey = 'SFMyNTY.original.json_isolation_key';
+
+      const requester = vi.fn<HttpRequester>().mockResolvedValue({
+        statusCode: 200,
+        headers: {
+          'content-type': 'application/json',
+          'set-cookie': ['_ui_key=JSON_NEW; Path=/; HttpOnly', 'wdctx=WDCTX_NEW; Path=/'],
+        },
+        body: JSON.stringify({ data: { ok: true } }),
+      });
+
+      const http = createClient(requester);
+      const storage = new AuthStorage(authPath);
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: {
+          _ui_key: originalUiKey,
+          wdctx: 'wdctx_v1',
+        },
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: now - 60_000,
+        verifiedAt: now - 60_000,
+        expiresAt: originalExpiresAt,
+      });
+
+      const manager = createManager(http, storage);
+      await manager.ensureAuthenticatedSession('allegrolokalnie.pl');
+
+      await http.requestText({
+        url: 'https://allegrolokalnie.pl/mobile_api',
+        method: 'POST',
+        domain: 'allegrolokalnie.pl',
+        json: { query: '{ viewer { id } }' },
+      });
+
+      const updated = await storage.getSession('allegrolokalnie.pl');
+      expect(updated?.cookies.wdctx).toBe('WDCTX_NEW');
+      expect(updated?.cookies._ui_key).toBe(originalUiKey);
+      expect(updated?.expiresAt).toBe(originalExpiresAt);
+    });
+  });
+
+  describe('2. Live auth.json mtime Reload', () => {
+    it('immediately loads externally overwritten auth.json without server restart', async () => {
+      const http = createClient(vi.fn<HttpRequester>());
+      const storage1 = new AuthStorage(authPath);
+      const storage2 = new AuthStorage(authPath);
+
+      await storage1.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.old_disk_cookie', wdctx: 'w_old' },
+        csrfToken: 'old_csrf',
+        userId: 'user-old',
+        obtainedAt: Date.now() - 60_000,
+        expiresAt: Date.now() + 600_000,
+      });
+
+      const manager = createManager(http, storage1);
+      const initial = await manager.ensureAuthenticatedSession('allegrolokalnie.pl');
+      expect(initial.userId).toBe('user-old');
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        'SFMyNTY.old_disk_cookie'
+      );
+
+      const mtimeBefore = await storage1.getFileMtimeMs();
+      await storage2.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.fresh_external_cookie', wdctx: 'w_new' },
+        csrfToken: 'fresh_csrf',
+        userId: 'user-new',
+        obtainedAt: Date.now(),
+        expiresAt: Date.now() + DEFAULT_SESSION_TTL_MS,
+      });
+      await ensureDistinctMtime(authPath, mtimeBefore);
+
+      const reloaded = await manager.ensureAuthenticatedSession('allegrolokalnie.pl');
+      expect(reloaded.userId).toBe('user-new');
+      expect(reloaded.csrfToken).toBe('fresh_csrf');
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        'SFMyNTY.fresh_external_cookie'
+      );
+
+      const status = await manager.getAuthStatus('allegrolokalnie.pl');
+      expect(status.authenticated).toBe(true);
+      expect(status.userId).toBe('user-new');
+      expect(status.isExpired).toBe(false);
+    });
+
+    it('recovers cleanly when an expired session is overwritten externally via a second AuthStorage', async () => {
+      const http = createClient(vi.fn<HttpRequester>());
+      const storage1 = new AuthStorage(authPath);
+      const storage2 = new AuthStorage(authPath);
+
+      await storage1.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.expired_cookie' },
+        userId: 'user-expired',
+        obtainedAt: Date.now() - 100_000,
+        expiresAt: Date.now() - 10_000,
+      });
+
+      const manager = createManager(http, storage1);
+      const expiredStatus = await manager.getAuthStatus('allegrolokalnie.pl');
+      expect(expiredStatus.authenticated).toBe(false);
+      expect(expiredStatus.isExpired).toBe(true);
+      await expect(manager.ensureAuthenticatedSession('allegrolokalnie.pl')).rejects.toThrow(
+        LokalnieAuthError
+      );
+
+      const mtimeBefore = await storage1.getFileMtimeMs();
+      await storage2.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.pushed_fresh_cookie' },
+        userId: 'user-pushed',
+        csrfToken: 'pushed_csrf',
+        obtainedAt: Date.now(),
+        expiresAt: Date.now() + DEFAULT_SESSION_TTL_MS,
+      });
+      await ensureDistinctMtime(authPath, mtimeBefore);
+
+      const recoveredStatus = await manager.getAuthStatus('allegrolokalnie.pl');
+      expect(recoveredStatus.authenticated).toBe(true);
+      expect(recoveredStatus.userId).toBe('user-pushed');
+
+      const hydrated = await manager.ensureAuthenticatedSession('allegrolokalnie.pl');
+      expect(hydrated.userId).toBe('user-pushed');
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        'SFMyNTY.pushed_fresh_cookie'
+      );
+    });
+  });
+
+  describe('3. Single-Flight Mid-Flight Recovery & place_bid Safety', () => {
+    it('fetchAuthenticatedHtml recovers once from HTTP 302 -> /logowanie via SessionRefreshProvider', async () => {
+      const authedHtml = await readFixture('konto-obserwowane.html');
+      const storage = new AuthStorage(authPath);
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.revoked_cookie' },
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: Date.now() - 10_000,
+        expiresAt: Date.now() + 600_000,
+      });
+
+      const requester = vi
+        .fn<HttpRequester>()
+        .mockResolvedValueOnce({
+          statusCode: 302,
+          headers: { location: 'https://allegrolokalnie.pl/logowanie' },
+          body: '',
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {},
+          body: authedHtml,
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {},
+          body: authedHtml,
+        });
+
+      const refreshProvider: SessionRefreshProvider = {
+        refreshSession: vi.fn(async () => '_ui_key=SFMyNTY.refreshed_after_302; wdctx=w2'),
+      };
+
+      const http = createClient(requester, { sessionRefreshProvider: refreshProvider });
+      const manager = createManager(http, storage);
+
+      const html = await manager.fetchAuthenticatedHtml(
+        'https://allegrolokalnie.pl/konto/oferty/obserwowane',
+        'allegrolokalnie.pl'
+      );
+
+      expect(html).toBe(authedHtml);
+      expect(refreshProvider.refreshSession).toHaveBeenCalledTimes(1);
+      expect(refreshProvider.refreshSession).toHaveBeenCalledWith({
+        domain: 'allegrolokalnie.pl',
+        reason: 'revoked',
+      });
+      // Initial failed 302 + verifySessionRemote + 1 retry
+      expect(requester).toHaveBeenCalledTimes(3);
+      const persisted = await storage.getSession('allegrolokalnie.pl');
+      expect(persisted?.cookies._ui_key).toBe('SFMyNTY.refreshed_after_302');
+    });
+
+    it('fetchAuthenticatedHtml recovers once from anonymous current_user: {} HTML via SessionRefreshProvider', async () => {
+      const anonHtml = await readFixture('oferty-gpus-auctions.html');
+      const authedHtml = await readFixture('konto-obserwowane.html');
+      const storage = new AuthStorage(authPath);
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.revoked_anon' },
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: Date.now() - 10_000,
+        expiresAt: Date.now() + 600_000,
+      });
+
+      const requester = vi
+        .fn<HttpRequester>()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {},
+          body: anonHtml,
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {},
+          body: authedHtml,
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {},
+          body: authedHtml,
+        });
+
+      const refreshProvider: SessionRefreshProvider = {
+        refreshSession: vi.fn(async () => '_ui_key=SFMyNTY.refreshed_from_anon'),
+      };
+
+      const http = createClient(requester, { sessionRefreshProvider: refreshProvider });
+      const manager = createManager(http, storage);
+
+      const html = await manager.fetchAuthenticatedHtml(
+        'https://allegrolokalnie.pl/konto/oferty/obserwowane',
+        'allegrolokalnie.pl'
+      );
+
+      expect(html).toBe(authedHtml);
+      expect(refreshProvider.refreshSession).toHaveBeenCalledTimes(1);
+      expect(requester).toHaveBeenCalledTimes(3);
+    });
+
+    it('deduplicates concurrent mid-flight 401 recoveries via single-flight lock', async () => {
+      const authedHtml = await readFixture('konto-obserwowane.html');
+      const storage = new AuthStorage(authPath);
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.stale_concurrent' },
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: Date.now() - 10_000,
+        expiresAt: Date.now() + 600_000,
+      });
+
+      const requester = vi.fn<HttpRequester>().mockResolvedValue({
+        statusCode: 200,
+        headers: {},
+        body: authedHtml,
+      });
+      const refreshProvider: SessionRefreshProvider = {
+        refreshSession: vi.fn(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          return '_ui_key=SFMyNTY.singleflight_recovered';
+        }),
+      };
+
+      const http = createClient(requester, { sessionRefreshProvider: refreshProvider });
+      const manager = createManager(http, storage);
+
+      const makeOp = (label: string) => async () => {
+        const cookie = await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key');
+        if (cookie === 'SFMyNTY.stale_concurrent') {
+          throw new LokalnieApiError('Unauthorized', 401, 'https://allegrolokalnie.pl/mobile_api');
+        }
+        return `${label}:${cookie}`;
+      };
+
+      const [r1, r2] = await Promise.all([
+        manager.withAuthRetry('allegrolokalnie.pl', makeOp('op1')),
+        manager.withAuthRetry('allegrolokalnie.pl', makeOp('op2')),
+      ]);
+
+      expect(r1).toBe('op1:SFMyNTY.singleflight_recovered');
+      expect(r2).toBe('op2:SFMyNTY.singleflight_recovered');
+      expect(refreshProvider.refreshSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('FavoritesService.addFavorite recovers from HTTP 401 on /mobile_api with fresh CSRF token', async () => {
+      const baseAuthedHtml = await readFixture('konto-obserwowane.html');
+      const refreshedHtml = baseAuthedHtml.replace('REDACTED_CSRF_TOKEN', 'FRESH_CSRF_TOKEN');
+      const storage = new AuthStorage(authPath);
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.stale_fav' },
+        csrfToken: 'OLD_CSRF_TOKEN',
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: Date.now() - 10_000,
+        expiresAt: Date.now() + 600_000,
+      });
+
+      const seenCsrfHeaders: Array<string | undefined> = [];
+      let mobileApiAttempts = 0;
+
+      const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+        const url = String(opts.url);
+        if (url.includes('/konto/oferty/obserwowane')) {
+          return { statusCode: 200, headers: {}, body: refreshedHtml };
+        }
+        if (url.includes('/mobile_api')) {
+          mobileApiAttempts += 1;
+          const headers = (opts.headers ?? {}) as Record<string, string>;
+          seenCsrfHeaders.push(headers['X-CSRF-Token']);
+          if (mobileApiAttempts === 1) {
+            return { statusCode: 401, headers: {}, body: 'Unauthorized' };
+          }
+          return {
+            statusCode: 200,
+            headers: {},
+            body: JSON.stringify({ data: { setFollowing: { state: true } } }),
+          };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      const refreshProvider: SessionRefreshProvider = {
+        refreshSession: vi.fn(async () => '_ui_key=SFMyNTY.recovered_fav'),
+      };
+
+      const http = createClient(requester, { sessionRefreshProvider: refreshProvider });
+      const manager = createManager(http, storage);
+      const adapter = new LokalnieAdapter({ httpClient: http, authManager: manager });
+      const favorites = new FavoritesService({ adapter, httpClient: http, authManager: manager });
+
+      const result = await favorites.addFavorite(
+        '00000000-0000-0000-0000-000000000501',
+        'allegrolokalnie.pl'
+      );
+
+      expect(result).toEqual({
+        platform: 'allegro_lokalnie',
+        domain: 'allegrolokalnie.pl',
+        listingId: '00000000-0000-0000-0000-000000000501',
+        favorited: true,
+      });
+      expect(refreshProvider.refreshSession).toHaveBeenCalledTimes(1);
+      expect(refreshProvider.refreshSession).toHaveBeenCalledWith({
+        domain: 'allegrolokalnie.pl',
+        reason: 'revoked',
+      });
+      expect(seenCsrfHeaders).toEqual(['OLD_CSRF_TOKEN', 'FRESH_CSRF_TOKEN']);
+    });
+
+    it('placeBid recovers pre-flight expiry before PUT, and NEVER retries live PUT on 401 or 500 failure', async () => {
+      process.env.LOKALNIE_ALLOW_LIVE_BIDDING = 'true';
+      const authedOffer = await readFixture('oferta-auction-authed.html');
+      const biddingApiJson = await readFixture('api-bidding-active.json');
+      const kontoObs = await readFixture('konto-obserwowane.html');
+
+      const parsedBidding = JSON.parse(biddingApiJson) as Record<string, unknown>;
+      parsedBidding.leader_id = 'other-leader-uuid';
+      const outbidJson = JSON.stringify(parsedBidding);
+
+      // 3a. Pre-flight expired session recovers cleanly BEFORE PUT
+      const storage1 = new AuthStorage(path.join(tempDir, 'auth-bid-1.json'));
+      await storage1.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.expired_preflight' },
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: Date.now() - 100_000,
+        expiresAt: Date.now() - 5_000,
+      });
+
+      let putCalls1 = 0;
+      const requester1 = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+        const url = String(opts.url);
+        if (url.includes('/konto/oferty/obserwowane')) {
+          return { statusCode: 200, headers: {}, body: kontoObs };
+        }
+        if (url.includes('/oferta/')) {
+          return { statusCode: 200, headers: {}, body: authedOffer };
+        }
+        if (url.includes('/api/offers/biddings/')) {
+          if (opts.method === 'PUT') {
+            putCalls1 += 1;
+            return { statusCode: 200, headers: {}, body: JSON.stringify({ ok: true }) };
+          }
+          return { statusCode: 200, headers: {}, body: outbidJson };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      const refreshProvider1: SessionRefreshProvider = {
+        refreshSession: vi.fn(async () => '_ui_key=SFMyNTY.fresh_for_bid'),
+      };
+      const http1 = createClient(requester1, { sessionRefreshProvider: refreshProvider1 });
+      const manager1 = createManager(http1, storage1);
+      const adapter1 = new LokalnieAdapter({ httpClient: http1, authManager: manager1 });
+      const auctions1 = new AuctionsService({
+        adapter: adapter1,
+        httpClient: http1,
+        authManager: manager1,
+        now: () => Date.parse('2026-11-29T14:00:00Z'),
+      });
+
+      const placed = await auctions1.placeBid({
+        listingId: 'kart-graf-sapphire',
+        maxPriceLimitPln: 50,
+        dryRun: false,
+      });
+      expect(placed.placed).toBe(true);
+      expect(putCalls1).toBe(1);
+      expect(refreshProvider1.refreshSession).toHaveBeenCalledTimes(1);
+      expect(refreshProvider1.refreshSession).toHaveBeenCalledWith({
+        domain: 'allegrolokalnie.pl',
+        reason: 'expired',
+      });
+
+      // 3b & 3c. Live PUT failing with 401 or 500 MUST NOT retry or emit a second PUT
+      for (const failStatus of [401, 500] as const) {
+        const storageFail = new AuthStorage(path.join(tempDir, `auth-bid-${failStatus}.json`));
+        await storageFail.saveSession({
+          domain: 'allegrolokalnie.pl',
+          cookies: { _ui_key: 'SFMyNTY.valid_before_put' },
+          csrfToken: 'CSRF_TOK',
+          userId: '00000000-0000-0000-0000-000000000001',
+          obtainedAt: Date.now() - 10_000,
+          expiresAt: Date.now() + 600_000,
+        });
+
+        let putCallsFail = 0;
+        const requesterFail = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+          const url = String(opts.url);
+          if (url.includes('/oferta/')) {
+            return { statusCode: 200, headers: {}, body: authedOffer };
+          }
+          if (url.includes('/api/offers/biddings/')) {
+            if (opts.method === 'PUT') {
+              putCallsFail += 1;
+              return { statusCode: failStatus, headers: {}, body: `Failure ${failStatus}` };
+            }
+            return { statusCode: 200, headers: {}, body: outbidJson };
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        });
+
+        const refreshProviderFail: SessionRefreshProvider = {
+          refreshSession: vi.fn(async () => '_ui_key=SFMyNTY.should_not_run'),
+        };
+        const httpFail = createClient(requesterFail, {
+          sessionRefreshProvider: refreshProviderFail,
+        });
+        const managerFail = createManager(httpFail, storageFail);
+        const adapterFail = new LokalnieAdapter({ httpClient: httpFail, authManager: managerFail });
+        const auctionsFail = new AuctionsService({
+          adapter: adapterFail,
+          httpClient: httpFail,
+          authManager: managerFail,
+          now: () => Date.parse('2026-11-29T14:00:00Z'),
+        });
+
+        await expect(
+          auctionsFail.placeBid({
+            listingId: 'kart-graf-sapphire',
+            maxPriceLimitPln: 50,
+            dryRun: false,
+          })
+        ).rejects.toThrow(LokalnieApiError);
+
+        expect(putCallsFail).toBe(1);
+        expect(refreshProviderFail.refreshSession).not.toHaveBeenCalled();
+      }
+    });
+  });
+
+  describe('4. Persisted 30-Min Cooldown Breaker & Recovery Reset', () => {
+    it('persists cooldownUntil, redacted lastError, and requiresManualIntervention across AuthManager instances and clears on completeLogin', async () => {
+      const authedHtml = await readFixture('konto-obserwowane.html');
+      const webhookFetcher = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(JSON.stringify({ ok: true }), { status: 200 })
+      );
+      const alertNotifier = new SessionAlertNotifier({
+        webhookUrl: 'https://hooks.example.com/alerts?token=secret_query',
+        minIntervalMs: 0,
+        fetcher: webhookFetcher,
+      });
+
+      const refreshProvider: SessionRefreshProvider = {
+        refreshSession: vi.fn(async () => {
+          throw new Error('Upstream rejected _ui_key=SFMyNTY.very_secret_cookie_value');
+        }),
+      };
+
+      const storage = new AuthStorage(authPath);
+      const http1 = createClient(vi.fn<HttpRequester>(), { sessionRefreshProvider: refreshProvider });
+      const manager1 = createManager(http1, { storage, alertNotifier });
+
+      // 1. First failure triggers refreshProvider, persists cooldown, and sends refresh_failed alert
+      await expect(manager1.ensureAuthenticatedSession('allegrolokalnie.pl')).rejects.toThrow(
+        LokalnieAuthError
+      );
+      expect(refreshProvider.refreshSession).toHaveBeenCalledTimes(1);
+
+      const persistedState = await storage.getAutoRefreshState('allegrolokalnie.pl');
+      expect(persistedState).toBeDefined();
+      expect(persistedState?.cooldownUntil).toBeGreaterThan(Date.now() + 25 * 60_000);
+      expect(persistedState?.requiresManualIntervention).toBe(true);
+      expect(persistedState?.lastError).toBeDefined();
+      expect(persistedState?.lastError).not.toContain('very_secret_cookie_value');
+      expect(persistedState?.lastError).toContain('_ui_key=***');
+
+      await vi.waitFor(() => {
+        expect(webhookFetcher).toHaveBeenCalledTimes(1);
+      });
+      const failedPayload = JSON.parse(
+        String(webhookFetcher.mock.calls[0]?.[1]?.body)
+      ) as Record<string, unknown>;
+      expect(failedPayload.event).toBe('refresh_failed');
+      expect(String(failedPayload.message)).not.toContain('very_secret_cookie_value');
+
+      // 2. Subsequent attempt on same manager AND brand-new manager reading same auth.json skip provider during cooldown
+      await expect(manager1.ensureAuthenticatedSession('allegrolokalnie.pl')).rejects.toThrow(
+        /cooldown/i
+      );
+
+      const http2 = createClient(
+        vi.fn<HttpRequester>().mockResolvedValue({
+          statusCode: 200,
+          headers: {},
+          body: authedHtml,
+        }),
+        { sessionRefreshProvider: refreshProvider }
+      );
+      const manager2 = createManager(http2, { storage, alertNotifier });
+
+      await expect(manager2.ensureAuthenticatedSession('allegrolokalnie.pl')).rejects.toThrow(
+        /cooldown/i
+      );
+      expect(refreshProvider.refreshSession).toHaveBeenCalledTimes(1);
+
+      const statusDuringCooldown = await manager2.getAuthStatus('allegrolokalnie.pl');
+      expect(statusDuringCooldown.autoRefresh?.cooldownActive).toBe(true);
+      expect(statusDuringCooldown.autoRefresh?.requiresManualIntervention).toBe(true);
+
+      // 3. Manual completeLogin clears persisted cooldown and fires refresh_recovered
+      const loginResult = await manager2.completeLogin(
+        '_ui_key=SFMyNTY.manual_recovered_cookie; wdctx=w_ok',
+        'allegrolokalnie.pl'
+      );
+      expect(loginResult.authenticated).toBe(true);
+      expect(await storage.getAutoRefreshState('allegrolokalnie.pl')).toBeUndefined();
+
+      const statusAfterRecovery = await manager2.getAuthStatus('allegrolokalnie.pl');
+      expect(statusAfterRecovery.autoRefresh?.cooldownActive).toBe(false);
+      expect(statusAfterRecovery.autoRefresh?.requiresManualIntervention).toBeUndefined();
+
+      await vi.waitFor(() => {
+        expect(webhookFetcher).toHaveBeenCalledTimes(2);
+      });
+      const recoveredPayload = JSON.parse(
+        String(webhookFetcher.mock.calls[1]?.[1]?.body)
+      ) as Record<string, unknown>;
+      expect(recoveredPayload.event).toBe('refresh_recovered');
+    });
+  });
+
+  describe('5. SSRF-Safe Webhook Alerts (SessionAlertNotifier)', () => {
+    it('allows https:// and loopback http:// URLs and strips query/hash in getMaskedWebhookUrl()', () => {
+      expect(validateAlertWebhookUrl('https://hooks.example.com/notify?token=abc#frag').hostname).toBe(
+        'hooks.example.com'
+      );
+      expect(validateAlertWebhookUrl('http://127.0.0.1:8080/hook').hostname).toBe('127.0.0.1');
+      expect(validateAlertWebhookUrl('http://localhost:3000/hook').hostname).toBe('localhost');
+      expect(validateAlertWebhookUrl('http://[::1]:9090/hook').hostname).toBe('[::1]');
+
+      const notifier = new SessionAlertNotifier({
+        webhookUrl: 'https://hooks.example.com/alerts/team?secret=xyz#hash',
+      });
+      expect(notifier.isEnabled()).toBe(true);
+      expect(notifier.getMaskedWebhookUrl()).toBe('https://hooks.example.com/alerts/team');
+    });
+
+    it('rejects public/LAN http://, file://, embedded credentials, and cloud metadata endpoints', async () => {
+      const disallowedUrls = [
+        'http://hooks.example.com/hook',
+        'http://192.168.1.50/hook',
+        'http://10.0.0.1/hook',
+        'file:///etc/passwd',
+        'https://user:pass@hooks.example.com/hook',
+        'http://169.254.169.254/latest/meta-data',
+        'https://169.254.169.254/hook',
+        'https://metadata.google.internal/computeMetadata/v1',
+        'https://sub.metadata.google.internal/hook',
+        'https://[fd00:ec2::254]/hook',
+        'https://[fe80::1]/hook',
+        'http://[::ffff:169.254.169.254]/hook',
+        'https://0.0.0.0/hook',
+      ];
+
+      for (const url of disallowedUrls) {
+        expect(() => validateAlertWebhookUrl(url)).toThrow(LokalnieError);
+
+        const fetcher = vi.fn<typeof fetch>();
+        const notifier = new SessionAlertNotifier({ webhookUrl: url, fetcher });
+        expect(notifier.isEnabled()).toBe(false);
+        expect(notifier.getMaskedWebhookUrl()).toBeUndefined();
+        expect(
+          await notifier.notify('refresh_failed', 'allegrolokalnie.pl', { message: 'test' })
+        ).toBe(false);
+        expect(fetcher).not.toHaveBeenCalled();
+      }
+    });
+
+    it('enforces minIntervalMs rate limiting per domain:event and resets cooldowns on refresh_recovered', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-01T10:00:00Z'));
+
+      const fetcher = vi.fn<typeof fetch>().mockImplementation(async () =>
+        new Response('ok', { status: 200 })
+      );
+      const notifier = new SessionAlertNotifier({
+        webhookUrl: 'https://hooks.example.com/hook',
+        minIntervalMs: 60_000,
+        fetcher,
+      });
+
+      expect(
+        await notifier.notify('expiry_warning', 'allegrolokalnie.pl', { message: 'Expiring soon' })
+      ).toBe(true);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+
+      // Rate-limited within 60s for same domain:event
+      vi.advanceTimersByTime(30_000);
+      expect(
+        await notifier.notify('expiry_warning', 'allegrolokalnie.pl', { message: 'Still expiring' })
+      ).toBe(false);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+
+      // Different event is not blocked
+      expect(
+        await notifier.notify('refresh_failed', 'allegrolokalnie.pl', { message: 'Failed' })
+      ).toBe(true);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+
+      // refresh_recovered resets cooldowns for expiry_warning / session_revoked / refresh_failed
+      expect(
+        await notifier.notify('refresh_recovered', 'allegrolokalnie.pl', { message: 'Recovered' })
+      ).toBe(true);
+      expect(fetcher).toHaveBeenCalledTimes(3);
+
+      expect(
+        await notifier.notify('expiry_warning', 'allegrolokalnie.pl', { message: 'Fresh window' })
+      ).toBe(true);
+      expect(fetcher).toHaveBeenCalledTimes(4);
+
+      // After minIntervalMs elapses, same event sends again
+      vi.advanceTimersByTime(60_001);
+      expect(
+        await notifier.notify('expiry_warning', 'allegrolokalnie.pl', { message: 'After interval' })
+      ).toBe(true);
+      expect(fetcher).toHaveBeenCalledTimes(5);
+    });
+
+    it('redacts sensitive tokens in payload and never throws on HTTP 500 or network failure', async () => {
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response('Server Error', { status: 500 }))
+        .mockRejectedValueOnce(new Error('ECONNREFUSED _ui_key=SFMyNTY.network_err_tok'))
+        .mockResolvedValueOnce(new Response('ok', { status: 200 }));
+
+      const notifier = new SessionAlertNotifier({
+        webhookUrl: 'http://127.0.0.1:9000/hook',
+        minIntervalMs: 60_000,
+        fetcher,
+      });
+
+      // HTTP 500 returns false without throwing and does not consume rate-limit slot
+      expect(
+        await notifier.notify('session_revoked', 'allegrolokalnie.pl', { message: 'fail 500' })
+      ).toBe(false);
+      // Network error returns false without throwing
+      expect(
+        await notifier.notify('session_revoked', 'allegrolokalnie.pl', { message: 'fail net' })
+      ).toBe(false);
+      // Subsequent 200 succeeds and redacts secrets from JSON payload
+      const delivered = await notifier.notify('session_revoked', 'allegrolokalnie.pl', {
+        message: 'Revoked _ui_key=SFMyNTY.secret_payload_tok; x-csrf-token=csrf_secret_123',
+        remainingHours: 12.5,
+        expiresAt: '2026-12-02T00:00:00.000Z',
+      });
+      expect(delivered).toBe(true);
+      expect(fetcher).toHaveBeenCalledTimes(3);
+
+      const sentBody = String(fetcher.mock.calls[2]?.[1]?.body);
+      expect(sentBody).not.toContain('secret_payload_tok');
+      expect(sentBody).not.toContain('csrf_secret_123');
+      const parsed = JSON.parse(sentBody) as Record<string, unknown>;
+      expect(parsed).toMatchObject({
+        service: 'allegro-lokalnie-mcp',
+        event: 'session_revoked',
+        domain: 'allegrolokalnie.pl',
+        remainingHours: 12.5,
+        expiresAt: '2026-12-02T00:00:00.000Z',
+      });
+      expect(String(parsed.message)).toContain('_ui_key=***');
+    });
+
+    it('blocks 302 redirect responses with redirect: manual and returns false without following', async () => {
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(null, {
+          status: 302,
+          headers: { location: 'http://169.254.169.254/latest/meta-data' },
+        })
+      );
+      const notifier = new SessionAlertNotifier({
+        webhookUrl: 'https://hooks.example.com/alert',
+        minIntervalMs: 0,
+        fetcher,
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+      });
+
+      const result = await notifier.notify('session_revoked', 'allegrolokalnie.pl', {
+        message: 'redirect test',
+      });
+      expect(result).toBe(false);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(fetcher.mock.calls[0]?.[1]).toEqual(
+        expect.objectContaining({
+          redirect: 'manual',
+        })
+      );
+    });
+
+    it('aborts and returns false without calling fetcher when dnsLookup resolves a public hostname to 169.254.169.254', async () => {
+      const fetcher = vi.fn<typeof fetch>();
+      const dnsLookup = vi.fn(async () => [{ address: '169.254.169.254', family: 4 }]);
+      const notifier = new SessionAlertNotifier({
+        webhookUrl: 'https://hooks.example.com/alert',
+        minIntervalMs: 0,
+        fetcher,
+        dnsLookup,
+      });
+
+      const result = await notifier.notify('session_revoked', 'allegrolokalnie.pl', {
+        message: 'ssrf dns test',
+      });
+      expect(result).toBe(false);
+      expect(dnsLookup).toHaveBeenCalledWith('hooks.example.com');
+      expect(fetcher).not.toHaveBeenCalled();
+    });
+
+    it('strips webhook query parameters from logger.warn stderr output on network errors', async () => {
+      process.env.LOKALNIE_LOG_LEVEL = 'warn';
+      const stderrChunks: string[] = [];
+      vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+        stderrChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+        return true;
+      }) as typeof process.stderr.write);
+
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockRejectedValue(
+          new Error(
+            'request to https://hooks.example.com/alert?token=secret-webhook-key failed, reason: ECONNREFUSED'
+          )
+        );
+      const notifier = new SessionAlertNotifier({
+        webhookUrl: 'https://hooks.example.com/alert?token=secret-webhook-key',
+        minIntervalMs: 0,
+        fetcher,
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+      });
+
+      const result = await notifier.notify('refresh_failed', 'allegrolokalnie.pl', {
+        message: 'network error test',
+      });
+      expect(result).toBe(false);
+
+      const stderrOutput = stderrChunks.join('');
+      expect(stderrOutput).toContain('Failed to deliver session alert webhook');
+      expect(stderrOutput).toContain('https://hooks.example.com/alert');
+      expect(stderrOutput).not.toContain('secret-webhook-key');
+    });
+  });
+
+  describe('6. ExecFileSessionRefreshProvider', () => {
+    it('rejects shell metacharacters, empty specs, and malformed JSON argv specs with LokalnieAuthError', () => {
+      const invalidSpecs = [
+        '',
+        '   ',
+        '/usr/local/bin/refresh; rm -rf /',
+        '/usr/local/bin/refresh && echo pwn',
+        '/usr/local/bin/refresh || true',
+        '/usr/local/bin/refresh | cat',
+        '/usr/local/bin/refresh `whoami`',
+        '/usr/local/bin/refresh $(id)',
+        '/usr/local/bin/refresh > /tmp/out',
+        '["/usr/local/bin/refresh"',
+        '[]',
+        '[""]',
+        '[123]',
+      ];
+
+      for (const spec of invalidSpecs) {
+        expect(() => parseRefreshCommandSpec(spec)).toThrow(LokalnieAuthError);
+        expect(() => new ExecFileSessionRefreshProvider({ commandSpec: spec })).toThrow(
+          LokalnieAuthError
+        );
+      }
+    });
+
+    it('parses JSON argv arrays and plain paths and passes standard flags/env via DI executor', async () => {
+      const executor = vi.fn<ExecFileExecutor>().mockResolvedValue({
+        stdout: JSON.stringify({
+          credential: '_ui_key=SFMyNTY.from_json; wdctx=w1',
+          userAgent: 'Mozilla/5.0 TestAgent',
+          expiresAtMs: 1_900_000_000_000,
+        }),
+        stderr: '',
+      });
+
+      const argvProvider = new ExecFileSessionRefreshProvider({
+        commandSpec: '["/usr/local/bin/refresh.sh","--fast"]',
+        timeoutMs: 12_000,
+        executor,
+      });
+
+      const res1 = await argvProvider.refreshSession({
+        domain: 'allegrolokalnie.pl',
+        reason: 'expired',
+      });
+      expect(res1).toEqual({
+        credential: '_ui_key=SFMyNTY.from_json; wdctx=w1',
+        userAgent: 'Mozilla/5.0 TestAgent',
+        expiresAtMs: 1_900_000_000_000,
+      });
+      expect(executor).toHaveBeenCalledWith(
+        '/usr/local/bin/refresh.sh',
+        ['--fast', '--platform=allegro_lokalnie', '--domain=allegrolokalnie.pl', '--reason=expired'],
+        expect.objectContaining({
+          shell: false,
+          timeout: 12_000,
+          env: expect.objectContaining({
+            LOKALNIE_REFRESH_DOMAIN: 'allegrolokalnie.pl',
+            LOKALNIE_REFRESH_REASON: 'expired',
+          }),
+        })
+      );
+
+      // Plain path + plain cookie string stdout + cookie JSON alias
+      executor.mockResolvedValueOnce({
+        stdout: '  _ui_key=SFMyNTY.plain_stdout; wdctx=w2  \n',
+        stderr: '',
+      });
+      const plainProvider = new ExecFileSessionRefreshProvider({
+        commandSpec: '/usr/local/bin/refresh-cookie',
+        executor,
+      });
+      const res2 = await plainProvider.refreshSession({
+        domain: 'allegrolokalnie.pl',
+        reason: 'unauthorized',
+      });
+      expect(res2).toEqual({ credential: '_ui_key=SFMyNTY.plain_stdout; wdctx=w2' });
+      expect(executor).toHaveBeenLastCalledWith(
+        '/usr/local/bin/refresh-cookie',
+        ['--platform=allegro_lokalnie', '--domain=allegrolokalnie.pl', '--reason=unauthorized'],
+        expect.objectContaining({ shell: false })
+      );
+
+      executor.mockResolvedValueOnce({
+        stdout: JSON.stringify({ cookie: '_ui_key=SFMyNTY.cookie_alias' }),
+        stderr: '',
+      });
+      expect(
+        await plainProvider.refreshSession({ domain: 'allegrolokalnie.pl', reason: 'revoked' })
+      ).toEqual({ credential: '_ui_key=SFMyNTY.cookie_alias' });
+    });
+
+    it('returns undefined on empty stdout and supports push-style auth.json reload in AuthManager', async () => {
+      const authedHtml = await readFixture('konto-obserwowane.html');
+      const storage = new AuthStorage(authPath);
+      const externalStorage = new AuthStorage(authPath);
+
+      const executor = vi.fn<ExecFileExecutor>().mockImplementation(async () => {
+        const mtimeBefore = await externalStorage.getFileMtimeMs();
+        await externalStorage.saveSession({
+          domain: 'allegrolokalnie.pl',
+          cookies: { _ui_key: 'SFMyNTY.push_written_cookie', wdctx: 'w_push' },
+          userId: '00000000-0000-0000-0000-000000000001',
+          obtainedAt: Date.now(),
+          expiresAt: Date.now() + DEFAULT_SESSION_TTL_MS,
+        });
+        await ensureDistinctMtime(authPath, mtimeBefore);
+        return { stdout: '   \n', stderr: '' };
+      });
+
+      const provider = new ExecFileSessionRefreshProvider({
+        commandSpec: '/usr/local/bin/push-refresh',
+        executor,
+      });
+
+      const http = createClient(
+        vi.fn<HttpRequester>().mockResolvedValue({
+          statusCode: 200,
+          headers: {},
+          body: authedHtml,
+        }),
+        { sessionRefreshProvider: provider }
+      );
+      const manager = createManager(http, storage);
+
+      const session = await manager.ensureAuthenticatedSession('allegrolokalnie.pl');
+      expect(executor).toHaveBeenCalledTimes(1);
+      expect(session.userId).toBe('00000000-0000-0000-0000-000000000001');
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        'SFMyNTY.push_written_cookie'
+      );
+    });
+
+    it('redacts secrets on non-zero exit / timeout and handles malformed JSON stdout', async () => {
+      const executor = vi
+        .fn<ExecFileExecutor>()
+        .mockRejectedValueOnce(
+          Object.assign(new Error('Command failed: _ui_key=SFMyNTY.leaked_cmd_secret'), {
+            code: 1,
+            stderr: '_ui_key=SFMyNTY.leaked_stderr_secret',
+          })
+        )
+        .mockRejectedValueOnce(
+          Object.assign(new Error('Timed out'), {
+            killed: true,
+            code: 'ETIMEDOUT',
+            signal: 'SIGTERM',
+          })
+        )
+        .mockResolvedValueOnce({ stdout: '{broken-json', stderr: '' });
+
+      const provider = new ExecFileSessionRefreshProvider({
+        commandSpec: '/usr/local/bin/failing-refresh',
+        timeoutMs: 2_500,
+        executor,
+      });
+
+      const err1 = await provider
+        .refreshSession({ domain: 'allegrolokalnie.pl', reason: 'expired' })
+        .catch((e: unknown) => e);
+      expect(err1).toBeInstanceOf(LokalnieAuthError);
+      expect((err1 as Error).message).not.toContain('leaked_cmd_secret');
+      expect((err1 as Error).message).not.toContain('leaked_stderr_secret');
+
+      await expect(
+        provider.refreshSession({ domain: 'allegrolokalnie.pl', reason: 'expired' })
+      ).rejects.toThrow(/2500ms timeout/);
+
+      await expect(
+        provider.refreshSession({ domain: 'allegrolokalnie.pl', reason: 'expired' })
+      ).rejects.toThrow(/malformed JSON/i);
+    });
+
+    it('createDefaultRefreshProviderFromEnv reads LOKALNIE_AUTH_REFRESH_CMD and timeout safely', () => {
+      expect(createDefaultRefreshProviderFromEnv()).toBeUndefined();
+
+      process.env.LOKALNIE_AUTH_REFRESH_CMD = '/usr/local/bin/refresh-cookie';
+      process.env.LOKALNIE_AUTH_REFRESH_TIMEOUT_MS = '45000';
+      expect(createDefaultRefreshProviderFromEnv()).toBeInstanceOf(
+        ExecFileSessionRefreshProvider
+      );
+
+      process.env.LOKALNIE_AUTH_REFRESH_TIMEOUT_MS = 'not-a-number';
+      expect(createDefaultRefreshProviderFromEnv()).toBeInstanceOf(
+        ExecFileSessionRefreshProvider
+      );
+    });
+
+    it('redacts command paths, flags, and cookie secrets (wdctx, _cmuid, JSON _ui_key) from logger.error stderr output', async () => {
+      process.env.LOKALNIE_LOG_LEVEL = 'error';
+      const stderrChunks: string[] = [];
+      vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+        stderrChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+        return true;
+      }) as typeof process.stderr.write);
+
+      const executor = vi.fn<ExecFileExecutor>().mockRejectedValue(
+        Object.assign(new Error('Command failed: /opt/bin/secret-tool --api-key=XYZ'), {
+          code: 1,
+          stderr: 'wdctx=WD_SECRET; _cmuid=CM_SECRET; {"_ui_key":"UI_SECRET"}',
+        })
+      );
+
+      const provider = new ExecFileSessionRefreshProvider({
+        commandSpec: '["/opt/bin/secret-tool","--api-key=XYZ"]',
+        executor,
+      });
+
+      await expect(
+        provider.refreshSession({ domain: 'allegrolokalnie.pl', reason: 'expired' })
+      ).rejects.toThrow(LokalnieAuthError);
+
+      const stderrOutput = stderrChunks.join('');
+      expect(stderrOutput).toContain('Session refresh command execution failed');
+      expect(stderrOutput).not.toContain('/opt/bin/secret-tool');
+      expect(stderrOutput).not.toContain('--api-key=XYZ');
+      expect(stderrOutput).not.toContain('WD_SECRET');
+      expect(stderrOutput).not.toContain('CM_SECRET');
+      expect(stderrOutput).not.toContain('UI_SECRET');
+    });
+
+    it('clamps LOKALNIE_AUTH_REFRESH_TIMEOUT_MS=999999999999 to MAX_REFRESH_TIMEOUT_MS (2_147_483_647)', async () => {
+      expect(MAX_REFRESH_TIMEOUT_MS).toBe(2_147_483_647);
+
+      process.env.LOKALNIE_AUTH_REFRESH_CMD = '/usr/local/bin/refresh-cookie';
+      process.env.LOKALNIE_AUTH_REFRESH_TIMEOUT_MS = '999999999999';
+
+      const providerFromEnv = createDefaultRefreshProviderFromEnv();
+      expect(providerFromEnv).toBeInstanceOf(ExecFileSessionRefreshProvider);
+      expect((providerFromEnv as unknown as { timeoutMs: number }).timeoutMs).toBe(2_147_483_647);
+
+      const executor = vi.fn<ExecFileExecutor>().mockResolvedValue({
+        stdout: '_ui_key=SFMyNTY.clamped_timeout_ok',
+        stderr: '',
+      });
+      const providerWithExecutor = new ExecFileSessionRefreshProvider({
+        commandSpec: '/usr/local/bin/refresh-cookie',
+        timeoutMs: 999_999_999_999,
+        executor,
+      });
+      await providerWithExecutor.refreshSession({ domain: 'allegrolokalnie.pl', reason: 'expired' });
+      expect(executor).toHaveBeenCalledWith(
+        '/usr/local/bin/refresh-cookie',
+        ['--platform=allegro_lokalnie', '--domain=allegrolokalnie.pl', '--reason=expired'],
+        expect.objectContaining({
+          timeout: 2_147_483_647,
+        })
+      );
+    });
+  });
+
+  describe('7. Keep-Alive Heartbeat', () => {
+    it('clamps intervals below 15 minutes, rejects <= 0, calls .unref(), runs GET /konto/oferty/obserwowane, and cleans up on stopKeepAlive()', async () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+      const authedHtml = await readFixture('konto-obserwowane.html');
+      const requester = vi.fn<HttpRequester>().mockResolvedValue({
+        statusCode: 200,
+        headers: {},
+        body: authedHtml,
+      });
+
+      const http = createClient(requester);
+      const storage = new AuthStorage(authPath);
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.keepalive_tok' },
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: Date.now(),
+        expiresAt: Date.now() + DEFAULT_SESSION_TTL_MS,
+      });
+
+      const manager = createManager(http, storage);
+
+      expect(manager.startKeepAlive(undefined)).toBe(false);
+      expect(manager.startKeepAlive(0)).toBe(false);
+      expect(manager.startKeepAlive(-5_000)).toBe(false);
+      expect(manager.isKeepAliveEnabled()).toBe(false);
+
+      const unrefSpy = vi.fn();
+      const realSetInterval = globalThis.setInterval;
+      const setIntervalSpy = vi
+        .spyOn(globalThis, 'setInterval')
+        .mockImplementation(((fn: (...args: unknown[]) => void, delay?: number) => {
+          const handle = realSetInterval(fn, delay);
+          const originalUnref = handle.unref.bind(handle);
+          handle.unref = () => {
+            unrefSpy();
+            return originalUnref();
+          };
+          return handle;
+        }) as typeof setInterval);
+
+      // Interval below 15 min is clamped up to MIN_KEEPALIVE_INTERVAL_MS (900_000)
+      expect(manager.startKeepAlive(1_000, 'allegrolokalnie.pl')).toBe(true);
+      expect(manager.isKeepAliveEnabled()).toBe(true);
+      expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), MIN_KEEPALIVE_INTERVAL_MS);
+      expect(unrefSpy).toHaveBeenCalledTimes(1);
+
+      // 14 minutes -> no heartbeat yet
+      await vi.advanceTimersByTimeAsync(14 * 60_000);
+      expect(requester).not.toHaveBeenCalled();
+
+      // Reaches 15 minutes -> executes GET /konto/oferty/obserwowane
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => {
+        expect(requester).toHaveBeenCalledTimes(1);
+      });
+      expect(String(requester.mock.calls[0]?.[0]?.url)).toBe(
+        'https://allegrolokalnie.pl/konto/oferty/obserwowane'
+      );
+
+      // stopKeepAlive() clears timer cleanly
+      manager.stopKeepAlive();
+      expect(manager.isKeepAliveEnabled()).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(30 * 60_000);
+      expect(requester).toHaveBeenCalledTimes(1);
+    });
+
+    it('skips keep-alive tick silently when unauthenticated or WAF-blocked', async () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+      const requester = vi.fn<HttpRequester>().mockResolvedValue({
+        statusCode: 429,
+        headers: {},
+        body: 'allegrocaptcha challenge',
+      });
+
+      const http = createClient(requester);
+      const storage = new AuthStorage(authPath);
+      const manager = createManager(http, storage);
+
+      expect(manager.startKeepAlive(MIN_KEEPALIVE_INTERVAL_MS, 'allegrolokalnie.pl')).toBe(true);
+
+      // 1. Unauthenticated -> skips silently
+      await vi.advanceTimersByTimeAsync(MIN_KEEPALIVE_INTERVAL_MS);
+      expect(requester).not.toHaveBeenCalled();
+
+      // 2. Authenticated but WAF-blocked -> skips silently
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.waf_test_tok' },
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: Date.now(),
+        expiresAt: Date.now() + DEFAULT_SESSION_TTL_MS,
+      });
+
+      await expect(
+        http.requestText({
+          url: 'https://allegrolokalnie.pl/oferty',
+          method: 'GET',
+          domain: 'allegrolokalnie.pl',
+        })
+      ).rejects.toThrow();
+      expect(http.getWafStatus('allegrolokalnie.pl').blocked).toBe(true);
+
+      requester.mockClear();
+      await vi.advanceTimersByTimeAsync(MIN_KEEPALIVE_INTERVAL_MS);
+      expect(requester).not.toHaveBeenCalled();
+    });
+
+    it('clamps LOKALNIE_KEEPALIVE_INTERVAL_MS=999999999999 to MAX_TIMER_MS (2_147_483_647) without TimeoutOverflowWarning', () => {
+      expect(MAX_TIMER_MS).toBe(2_147_483_647);
+      process.env.LOKALNIE_KEEPALIVE_INTERVAL_MS = '999999999999';
+
+      const http = createClient(vi.fn<HttpRequester>());
+      const storage = new AuthStorage(authPath);
+      const manager = createManager(http, storage);
+
+      const realSetInterval = globalThis.setInterval;
+      const setIntervalSpy = vi
+        .spyOn(globalThis, 'setInterval')
+        .mockImplementation(((fn: (...args: unknown[]) => void, delay?: number) => {
+          return realSetInterval(fn, delay);
+        }) as typeof setInterval);
+      const emitWarningSpy = vi.spyOn(process, 'emitWarning');
+
+      try {
+        expect(manager.startKeepAlive(undefined, 'allegrolokalnie.pl')).toBe(true);
+        expect(manager.isKeepAliveEnabled()).toBe(true);
+        expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), MAX_TIMER_MS);
+
+        const timeoutOverflowWarnings = emitWarningSpy.mock.calls.filter((call) => {
+          const first = call[0];
+          const second = call[1];
+          const msg = first instanceof Error ? first.message : String(first);
+          const name = first instanceof Error ? first.name : typeof second === 'string' ? second : '';
+          return name === 'TimeoutOverflowWarning' || msg.includes('TimeoutOverflowWarning');
+        });
+        expect(timeoutOverflowWarnings).toHaveLength(0);
+      } finally {
+        manager.stopKeepAlive();
+      }
+    });
+  });
+});

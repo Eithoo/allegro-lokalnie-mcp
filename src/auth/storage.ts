@@ -14,6 +14,16 @@ import { DEFAULT_DOMAIN, type LokalnieDomain } from '../config/domains.js';
 /** Default Allegro Lokalnie `_ui_key` Plug cookie lifetime (30 days in ms). */
 export const DEFAULT_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
+const TRACKED_SESSION_COOKIE_NAMES = ['_ui_key', '_cmuid', 'wdctx'] as const;
+
+export interface AutoRefreshState {
+  cooldownUntil?: number;
+  lastAttemptAt?: number;
+  lastSuccessAt?: number;
+  lastError?: string;
+  requiresManualIntervention?: boolean;
+}
+
 export interface StoredSession {
   domain: LokalnieDomain;
   cookies: Record<string, string>;
@@ -30,6 +40,13 @@ export interface AuthStoreData {
   version: 1;
   activeDomain?: LokalnieDomain;
   sessions: Partial<Record<LokalnieDomain, StoredSession>>;
+  autoRefresh?: Partial<Record<LokalnieDomain, AutoRefreshState>>;
+}
+
+export interface UpdateSessionCookiesOptions {
+  ttlMs?: number;
+  allowUiKeyRotation?: boolean;
+  expectedUserId?: string;
 }
 
 /**
@@ -50,6 +67,21 @@ export class AuthStorage {
     return this.filePath;
   }
 
+  /**
+   * Returns the auth file modification timestamp in ms, or `undefined` when missing.
+   */
+  public async getFileMtimeMs(): Promise<number | undefined> {
+    try {
+      const stat = await fs.stat(this.filePath);
+      return stat.mtimeMs;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
   public async load(): Promise<AuthStoreData> {
     try {
       const raw = await fs.readFile(this.filePath, 'utf-8');
@@ -63,12 +95,20 @@ export class AuthStorage {
         return { version: 1, sessions: {} };
       }
       const parsed = parsedUnknown as Partial<AuthStoreData>;
-      return {
+      const store: AuthStoreData = {
         version: 1,
         activeDomain: parsed.activeDomain ?? DEFAULT_DOMAIN,
         sessions:
           parsed.sessions && typeof parsed.sessions === 'object' ? { ...parsed.sessions } : {},
       };
+      if (
+        parsed.autoRefresh &&
+        typeof parsed.autoRefresh === 'object' &&
+        !Array.isArray(parsed.autoRefresh)
+      ) {
+        store.autoRefresh = { ...parsed.autoRefresh };
+      }
+      return store;
     } catch (error) {
       if (
         (error as NodeJS.ErrnoException).code === 'ENOENT' ||
@@ -89,6 +129,9 @@ export class AuthStorage {
       version: 1,
       activeDomain: data.activeDomain ?? DEFAULT_DOMAIN,
       sessions: data.sessions ?? {},
+      ...(data.autoRefresh && Object.keys(data.autoRefresh).length > 0
+        ? { autoRefresh: data.autoRefresh }
+        : {}),
     };
 
     const serialized = JSON.stringify(payload, null, 2);
@@ -133,6 +176,9 @@ export class AuthStorage {
       const store = await this.load();
       const hadData = Boolean(store.sessions[domain]);
       delete store.sessions[domain];
+      if (store.autoRefresh) {
+        delete store.autoRefresh[domain];
+      }
       await this.save(store);
       return hadData;
     });
@@ -141,6 +187,107 @@ export class AuthStorage {
   public async clearAll(): Promise<void> {
     return this.withMutationLock(async () => {
       await this.save({ version: 1, sessions: {} });
+    });
+  }
+
+  /**
+   * Reads persisted auto-refresh state for `domain`.
+   */
+  public async getAutoRefreshState(
+    domain: LokalnieDomain = DEFAULT_DOMAIN
+  ): Promise<AutoRefreshState | undefined> {
+    return this.withMutationLock(async () => {
+      const store = await this.load();
+      return store.autoRefresh?.[domain];
+    });
+  }
+
+  /**
+   * Persists auto-refresh state for `domain` atomically.
+   */
+  public async saveAutoRefreshState(
+    domain: LokalnieDomain,
+    state: AutoRefreshState
+  ): Promise<void> {
+    return this.withMutationLock(async () => {
+      const store = await this.load();
+      store.autoRefresh = {
+        ...(store.autoRefresh ?? {}),
+        [domain]: { ...state },
+      };
+      await this.save(store);
+    });
+  }
+
+  /**
+   * Removes persisted auto-refresh state for `domain`.
+   */
+  public async clearAutoRefreshState(domain: LokalnieDomain = DEFAULT_DOMAIN): Promise<void> {
+    return this.withMutationLock(async () => {
+      const store = await this.load();
+      if (!store.autoRefresh?.[domain]) {
+        return;
+      }
+      delete store.autoRefresh[domain];
+      await this.save(store);
+    });
+  }
+
+  /**
+   * Updates tracked session cookies on an existing authenticated session without persisting anonymous cookies.
+   */
+  public async updateSessionCookies(
+    domain: LokalnieDomain,
+    updatedCookies: Record<string, string>,
+    ttlOrOptions: number | UpdateSessionCookiesOptions = DEFAULT_SESSION_TTL_MS
+  ): Promise<{ updated: boolean; uiKeyRotated: boolean }> {
+    const options: UpdateSessionCookiesOptions =
+      typeof ttlOrOptions === 'number' ? { ttlMs: ttlOrOptions } : ttlOrOptions;
+    const ttlMs = options.ttlMs ?? DEFAULT_SESSION_TTL_MS;
+    const allowUiKeyRotation = options.allowUiKeyRotation ?? true;
+    const expectedUserId = options.expectedUserId;
+
+    return this.withMutationLock(async () => {
+      const store = await this.load();
+      const existing = store.sessions[domain];
+      if (!existing || !existing.userId || !existing.cookies?._ui_key) {
+        return { updated: false, uiKeyRotated: false };
+      }
+      if (expectedUserId !== undefined && existing.userId !== expectedUserId) {
+        return { updated: false, uiKeyRotated: false };
+      }
+
+      const filteredChangedCookies: Record<string, string> = {};
+      for (const name of TRACKED_SESSION_COOKIE_NAMES) {
+        if (name === '_ui_key' && !allowUiKeyRotation) {
+          continue;
+        }
+        const rawValue = updatedCookies[name];
+        if (typeof rawValue === 'string') {
+          const trimmed = rawValue.trim();
+          if (trimmed && trimmed !== existing.cookies[name]) {
+            filteredChangedCookies[name] = trimmed;
+          }
+        }
+      }
+
+      if (Object.keys(filteredChangedCookies).length === 0) {
+        return { updated: false, uiKeyRotated: false };
+      }
+
+      const uiKeyRotated = Boolean(filteredChangedCookies._ui_key);
+      const now = Date.now();
+      store.sessions[domain] = {
+        ...existing,
+        cookies: {
+          ...existing.cookies,
+          ...filteredChangedCookies,
+        },
+        verifiedAt: now,
+        expiresAt: uiKeyRotated ? now + ttlMs : existing.expiresAt,
+      };
+      await this.save(store);
+      return { updated: true, uiKeyRotated };
     });
   }
 

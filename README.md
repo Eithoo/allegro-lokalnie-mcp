@@ -44,7 +44,9 @@ src/
 │   ├── cookie-jar.ts     # Scoped _ui_key / _cmuid / wdctx cookie jar & cURL parser
 │   └── errors.ts         # Structured error hierarchy with inline credential redaction
 ├── auth/
-│   ├── manager.ts        # Session verification (current_user.id), /konto/* checks & locks
+│   ├── alerts.ts         # SSRF-safe, rate-limited session lifecycle webhook notifier
+│   ├── manager.ts        # Session verification (current_user.id), mtime reload, keep-alive & retry
+│   ├── refresh-providers.ts # shell:false execFile refresh hook (LOKALNIE_AUTH_REFRESH_CMD)
 │   └── storage.ts        # Atomic 0600 auth.json store in ~/.allegro-lokalnie/auth.json
 ├── parsers/
 │   ├── account.parser.ts # /konto/oferty/{obserwowane,licytuje,kupione} & saved searches
@@ -57,9 +59,9 @@ src/
 │   └── favorites.ts      # Watchlist & saved searches via GraphQL + REST fallback
 ├── tools/
 │   ├── auctions.tools.ts # discover_ending_auctions, get_bidding_status, place_bid, list_my_bids
-│   ├── auth.tools.ts     # login_start, login_complete, get_auth_status, logout
+│   ├── auth.tools.ts     # login_start, login_complete, get_auth_status (with autoRefresh), logout
 │   ├── favorites.tools.ts# list_favorites, add_favorite, remove_favorite, list/remove saved searches
-│   ├── health.tools.ts   # check_health diagnostics, masked proxy status & 3s probe
+│   ├── health.tools.ts   # check_health diagnostics, masked proxy/webhook, autoRefresh & 3s probe
 │   ├── response.ts       # Standard MCP result wrapper & content blocks
 │   └── search.tools.ts   # search_listings_basic, search_listings, details, seller, similar, suggest
 ├── utils/                # Diacritic-folding keyword guards, grosze math, currency & LRU cache
@@ -99,7 +101,7 @@ Set `--tool-mode basic` (`LOKALNIE_TOOL_MODE=basic`) for a compact, zero-auth mo
 | `list_saved_searches` | — | Yes | Saved search alerts from `/konto/wyszukiwania/obserwowane` |
 | `remove_saved_search` | — | Yes | Unfollow saved search via GraphQL `unfollowSearch` |
 
-*\*`get_bidding_status` automatically uses SSR HTML when unauthenticated (`anonymous_ssr`) and upgrades to `GET /api/offers/biddings/{id}` (`authenticated_api`) when logged in.*
+*\*`get_bidding_status` automatically uses SSR HTML when unauthenticated (`anonymous_ssr`) and upgrades to `GET /api/offers/biddings/{id}` (`authenticated_api`) when logged in. `get_auth_status` (`src/tools/auth.tools.ts`) and `check_health` (`src/tools/health.tools.ts`) also report non-secret `autoRefresh` telemetry (configured refresh mode, cooldown state, masked webhook status, keep-alive state, and manual-intervention flags).*
 
 ---
 
@@ -174,7 +176,10 @@ const lokalnie = createLokalnieMcpServer({
 ## 💻 CLI Flags & Environment Variables
 
 - **Flags:** `--help` (`-h`), `--version` (`-v`), `--check-health`, `--probe-network`, `--tool-mode <full|basic>`, `--domain <domain>`, `--debug`
-- **Env Vars:** `LOKALNIE_TOOL_MODE`, `LOKALNIE_SESSION_COOKIE`, `LOKALNIE_AUTH_PATH`, `LOKALNIE_PROXY_URL`, `LOKALNIE_ALLOW_LIVE_BIDDING`, `LOKALNIE_MAX_BID_PLN`, `LOKALNIE_HTTP_TIMEOUT_MS`, `LOKALNIE_EXCHANGE_RATES_JSON`, `LOKALNIE_LOG_LEVEL`
+- **Env Vars (Core):** `LOKALNIE_TOOL_MODE`, `LOKALNIE_SESSION_COOKIE`, `LOKALNIE_AUTH_PATH`, `LOKALNIE_PROXY_URL`, `LOKALNIE_ALLOW_LIVE_BIDDING`, `LOKALNIE_MAX_BID_PLN`, `LOKALNIE_HTTP_TIMEOUT_MS`, `LOKALNIE_EXCHANGE_RATES_JSON`, `LOKALNIE_LOG_LEVEL`
+- **Env Vars (24/7 Session Resilience):** `LOKALNIE_AUTH_REFRESH_CMD`, `LOKALNIE_AUTH_REFRESH_TIMEOUT_MS`, `LOKALNIE_AUTH_REFRESH_COOLDOWN_MS`, `LOKALNIE_ALERT_WEBHOOK_URL`, `LOKALNIE_EXPIRY_ALERT_HOURS`, `LOKALNIE_KEEPALIVE_INTERVAL_MS`
+
+See [docs/installation.md](docs/installation.md) for defaults, webhook/refresh semantics, and non-secret `autoRefresh` telemetry exposed by `get_auth_status` and `check_health`.
 
 ---
 
@@ -182,7 +187,7 @@ const lokalnie = createLokalnieMcpServer({
 
 - **Installation, Docker & Daemon Config:** [docs/installation.md](docs/installation.md)
 - **Security Policy & Bidding Guardrails:** [docs/SECURITY.md](docs/SECURITY.md)
-- **Test Infrastructure (`13` suites / `78` tests):** [docs/test-infrastructure.md](docs/test-infrastructure.md)
+- **Test Infrastructure (`14` suites / `109` tests):** [docs/test-infrastructure.md](docs/test-infrastructure.md)
 - **Contributing Guidelines:** [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)
 - **Companion OLX Marketplace MCP:** [`olx-mcp-light`](https://github.com/Eithoo/olx-mcp-light)
 

@@ -4,6 +4,9 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { SessionAlertNotifier } from '../auth/alerts.js';
+import type { AuthManager } from '../auth/manager.js';
+import { ExecFileSessionRefreshProvider } from '../auth/refresh-providers.js';
 import { AuthStorage, type AuthStoreData } from '../auth/storage.js';
 import {
   DEFAULT_DOMAIN,
@@ -56,6 +59,17 @@ export interface DomainAuthHealth {
   readonly verifiedAt?: string;
 }
 
+export interface HealthAutoRefreshSummary {
+  readonly configuredMode: 'custom' | 'cmd' | 'disabled';
+  readonly webhookConfigured: boolean;
+  readonly webhookUrl: string | null;
+  readonly keepAliveEnabled: boolean;
+  readonly cooldownActive: boolean;
+  readonly cooldownUntil?: string;
+  readonly requiresManualIntervention: boolean;
+  readonly lastError?: string;
+}
+
 export interface HealthCheckReport {
   readonly status: 'ok' | 'degraded';
   readonly version: string;
@@ -68,6 +82,7 @@ export interface HealthCheckReport {
   readonly liveBiddingEnabled: boolean;
   readonly authStatus: Record<string, DomainAuthHealth>;
   readonly wafStatus: Record<string, WafStatus>;
+  readonly autoRefresh: HealthAutoRefreshSummary;
   readonly probeResult?: HealthProbeResult;
 }
 
@@ -77,12 +92,15 @@ export interface HealthCheckOptions {
   readonly toolMode?: LokalnieToolMode;
   readonly httpClient?: LokalnieHttpClient;
   readonly authStorage?: AuthStorage;
+  readonly authManager?: AuthManager;
+  readonly alertNotifier?: SessionAlertNotifier;
 }
 
 export interface HealthToolsContext {
   readonly httpClient: LokalnieHttpClient;
   readonly authStorage: AuthStorage;
   readonly toolMode: LokalnieToolMode;
+  readonly authManager?: AuthManager;
 }
 
 /**
@@ -218,6 +236,50 @@ export async function performHealthCheck(
       overallStatus = 'degraded';
     }
 
+    let targetHealthDomain: LokalnieDomain = DEFAULT_DOMAIN;
+    try {
+      targetHealthDomain = resolveSingleDomain(options.domain ?? DEFAULT_DOMAIN);
+    } catch {
+      targetHealthDomain = DEFAULT_DOMAIN;
+    }
+
+    const provider = httpClient.getSessionRefreshProvider();
+    const configuredMode: HealthAutoRefreshSummary['configuredMode'] =
+      provider instanceof ExecFileSessionRefreshProvider
+        ? 'cmd'
+        : provider
+          ? 'custom'
+          : process.env.LOKALNIE_AUTH_REFRESH_CMD?.trim()
+            ? 'cmd'
+            : 'disabled';
+
+    const alertNotifier =
+      options.alertNotifier ?? options.authManager?.getAlertNotifier() ?? new SessionAlertNotifier();
+    const rawKeepAlive = process.env.LOKALNIE_KEEPALIVE_INTERVAL_MS?.trim();
+    const keepAliveEnvActive = Boolean(
+      rawKeepAlive && /^\d+$/.test(rawKeepAlive) && Number.parseInt(rawKeepAlive, 10) > 0
+    );
+    const keepAliveEnabled = options.authManager
+      ? options.authManager.isKeepAliveEnabled()
+      : keepAliveEnvActive;
+
+    const arState = storeData.autoRefresh?.[targetHealthDomain];
+    const cooldownActive = Boolean(arState?.cooldownUntil && arState.cooldownUntil > nowMs);
+    const autoRefresh: HealthAutoRefreshSummary = {
+      configuredMode,
+      webhookConfigured: alertNotifier.isEnabled(),
+      webhookUrl: alertNotifier.getMaskedWebhookUrl() ?? null,
+      keepAliveEnabled,
+      cooldownActive,
+      ...(arState?.cooldownUntil !== undefined
+        ? { cooldownUntil: new Date(arState.cooldownUntil).toISOString() }
+        : {}),
+      requiresManualIntervention: Boolean(arState?.requiresManualIntervention),
+      ...(arState?.lastError
+        ? { lastError: redactSensitiveText(arState.lastError, rawProxy) }
+        : {}),
+    };
+
     return {
       status: overallStatus,
       version: SERVER_VERSION,
@@ -230,6 +292,7 @@ export async function performHealthCheck(
       liveBiddingEnabled: process.env.LOKALNIE_ALLOW_LIVE_BIDDING?.trim().toLowerCase() === 'true',
       authStatus,
       wafStatus,
+      autoRefresh,
       ...(probeResult ? { probeResult } : {}),
     };
   } finally {
@@ -271,6 +334,7 @@ export function registerHealthTools(
           toolMode: context.toolMode,
           httpClient: context.httpClient,
           authStorage: context.authStorage,
+          authManager: context.authManager,
         })
       )
   );
