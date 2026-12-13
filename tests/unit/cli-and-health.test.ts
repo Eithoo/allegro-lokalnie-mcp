@@ -4,6 +4,9 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SessionAlertNotifier } from '../../src/auth/alerts.js';
+import { AuthManager } from '../../src/auth/manager.js';
+import { ExecFileSessionRefreshProvider } from '../../src/auth/refresh-providers.js';
 import { AuthStorage } from '../../src/auth/storage.js';
 import { LokalnieHttpClient, type HttpRequester } from '../../src/http/client.js';
 import { formatHelpText, handleCliCommand, parseCliArgs } from '../../src/index.js';
@@ -21,6 +24,13 @@ describe('Milestone 6 — Diagnostics, Server Factory & Strict CLI', () => {
     delete process.env.LOKALNIE_SESSION_COOKIE;
     delete process.env.LOKALNIE_PROXY_URL;
     delete process.env.LOKALNIE_ALLOW_LIVE_BIDDING;
+    delete process.env.LOKALNIE_AUTH_REFRESH_CMD;
+    delete process.env.LOKALNIE_AUTH_REFRESH_TIMEOUT_MS;
+    delete process.env.LOKALNIE_AUTH_REFRESH_COOLDOWN_MS;
+    delete process.env.LOKALNIE_ALERT_WEBHOOK_URL;
+    delete process.env.LOKALNIE_EXPIRY_ALERT_HOURS;
+    delete process.env.LOKALNIE_KEEPALIVE_INTERVAL_MS;
+    delete process.env.LOKALNIE_AUTH_PATH;
     while (createdClients.length > 0) {
       createdClients.pop()?.destroy();
     }
@@ -201,6 +211,68 @@ describe('Milestone 6 — Diagnostics, Server Factory & Strict CLI', () => {
       await fullClient.close().catch(() => undefined);
       await fullCtx.server.close().catch(() => undefined);
       fullCtx.destroy();
+    }
+  });
+
+  it('documents all 6 session-resilience env vars in formatHelpText() and reports non-secret autoRefresh summary in performHealthCheck()', async () => {
+    const help = formatHelpText();
+    expect(help).toContain('LOKALNIE_AUTH_REFRESH_CMD');
+    expect(help).toContain('LOKALNIE_AUTH_REFRESH_TIMEOUT_MS');
+    expect(help).toContain('LOKALNIE_AUTH_REFRESH_COOLDOWN_MS');
+    expect(help).toContain('LOKALNIE_ALERT_WEBHOOK_URL');
+    expect(help).toContain('LOKALNIE_EXPIRY_ALERT_HOURS');
+    expect(help).toContain('LOKALNIE_KEEPALIVE_INTERVAL_MS');
+
+    tempDir = await fs.mkdtemp(path.join(ROOT_DIR, '.tmp-health-ar-'));
+    const storage = new AuthStorage(path.join(tempDir, 'auth.json'));
+    const cooldownUntil = Date.now() + 1_200_000;
+    await storage.saveAutoRefreshState('allegrolokalnie.pl', {
+      cooldownUntil,
+      lastAttemptAt: Date.now() - 1_000,
+      lastError: 'Upstream rejected _ui_key=SFMyNTY.health_leak_secret',
+      requiresManualIntervention: true,
+    });
+
+    const cmdProvider = new ExecFileSessionRefreshProvider({
+      commandSpec: '/usr/local/bin/refresh-session',
+      executor: vi.fn(async () => ({ stdout: '', stderr: '' })),
+    });
+    const cmdHttp = new LokalnieHttpClient({
+      requester: vi.fn<HttpRequester>(),
+      sessionRefreshProvider: cmdProvider,
+      baseRetryDelayMs: 0,
+      minRequestIntervalMs: 0,
+    });
+    createdClients.push(cmdHttp);
+
+    const notifier = new SessionAlertNotifier({
+      webhookUrl: 'https://hooks.example.com/session-alerts?token=super_secret_token#frag',
+    });
+    const authManager = new AuthManager(cmdHttp, { storage, alertNotifier: notifier });
+    authManager.startKeepAlive(900_000, 'allegrolokalnie.pl');
+
+    try {
+      const report = await performHealthCheck({
+        httpClient: cmdHttp,
+        authStorage: storage,
+        authManager,
+        alertNotifier: notifier,
+      });
+
+      expect(report.autoRefresh).toEqual({
+        configuredMode: 'cmd',
+        webhookConfigured: true,
+        webhookUrl: 'https://hooks.example.com/session-alerts',
+        keepAliveEnabled: true,
+        cooldownActive: true,
+        cooldownUntil: new Date(cooldownUntil).toISOString(),
+        requiresManualIntervention: true,
+        lastError: expect.not.stringContaining('health_leak_secret'),
+      });
+      expect(report.autoRefresh.lastError).toContain('_ui_key=***');
+      expect(JSON.stringify(report.autoRefresh)).not.toContain('super_secret_token');
+    } finally {
+      authManager.stopKeepAlive();
     }
   });
 });

@@ -34,6 +34,8 @@ export * from './http/cookie-jar.js';
 export * from './http/errors.js';
 export * from './http/client.js';
 export * from './auth/storage.js';
+export * from './auth/alerts.js';
+export * from './auth/refresh-providers.js';
 export * from './auth/manager.js';
 export * from './parsers/listing.parser.js';
 export * from './parsers/offer.parser.js';
@@ -206,15 +208,21 @@ export function formatHelpText(): string {
     '  --debug                    Enable verbose debug logging to stderr',
     '',
     'Environment Variables:',
-    '  LOKALNIE_TOOL_MODE            "full" (default) or "basic"',
-    '  LOKALNIE_SESSION_COOKIE       Pre-authenticated _ui_key / Cookie / cURL for headless daemons',
-    '  LOKALNIE_AUTH_PATH            Persistent session JSON path (default: ~/.allegro-lokalnie/auth.json)',
-    '  LOKALNIE_PROXY_URL            Optional HTTP(S) proxy URL (credentials auto-masked in logs)',
-    '  LOKALNIE_ALLOW_LIVE_BIDDING   Set "true" to enable live PUT /api/offers/biddings/{id} calls',
-    '  LOKALNIE_MAX_BID_PLN          Optional hard server-side maximum bid ceiling in PLN',
-    '  LOKALNIE_HTTP_TIMEOUT_MS      Upstream HTTP request timeout in ms (1000-120000)',
-    '  LOKALNIE_EXCHANGE_RATES_JSON  Optional JSON map of currency rates per 1 PLN',
-    '  LOKALNIE_LOG_LEVEL            Log level: debug, info, warn, error',
+    '  LOKALNIE_TOOL_MODE                "full" (default) or "basic"',
+    '  LOKALNIE_SESSION_COOKIE           Pre-authenticated _ui_key / Cookie / cURL for headless daemons',
+    '  LOKALNIE_AUTH_PATH                Persistent session JSON path (default: ~/.allegro-lokalnie/auth.json)',
+    '  LOKALNIE_AUTH_REFRESH_CMD         Optional local refresh command/JSON argv for unattended re-auth',
+    '  LOKALNIE_AUTH_REFRESH_TIMEOUT_MS  Refresh command timeout in ms (default: 30000)',
+    '  LOKALNIE_AUTH_REFRESH_COOLDOWN_MS Cooldown after failed refresh in ms (default: 1800000)',
+    '  LOKALNIE_ALERT_WEBHOOK_URL        Optional HTTPS (or loopback HTTP) webhook URL for session alerts',
+    '  LOKALNIE_EXPIRY_ALERT_HOURS       Hours before expiry to emit warning alert (default: 48)',
+    '  LOKALNIE_KEEPALIVE_INTERVAL_MS    Optional pure-HTTP keep-alive interval in ms (min: 900000)',
+    '  LOKALNIE_PROXY_URL                Optional HTTP(S) proxy URL (credentials auto-masked in logs)',
+    '  LOKALNIE_ALLOW_LIVE_BIDDING       Set "true" to enable live PUT /api/offers/biddings/{id} calls',
+    '  LOKALNIE_MAX_BID_PLN              Optional hard server-side maximum bid ceiling in PLN',
+    '  LOKALNIE_HTTP_TIMEOUT_MS          Upstream HTTP request timeout in ms (1000-120000)',
+    '  LOKALNIE_EXCHANGE_RATES_JSON      Optional JSON map of currency rates per 1 PLN',
+    '  LOKALNIE_LOG_LEVEL                Log level: debug, info, warn, error',
   ].join('\n');
 }
 
@@ -270,7 +278,7 @@ export async function startServer(args: CliArgs = parseCliArgs([])): Promise<voi
     process.env.LOKALNIE_TOOL_MODE = args.toolMode;
   }
 
-  const { server, toolMode, destroy } = createLokalnieMcpServer({
+  const { server, toolMode, authManager, destroy } = createLokalnieMcpServer({
     toolMode: args.toolMode,
     defaultDomain: parseStrictDomain(args.domain ?? '') ?? DEFAULT_DOMAIN,
   });
@@ -293,6 +301,7 @@ export async function startServer(args: CliArgs = parseCliArgs([])): Promise<voi
     process.off('SIGTERM', onSigterm);
 
     logger.info(`Shutting down allegro-lokalnie-mcp (${reason})`);
+    authManager.stopKeepAlive();
     try {
       await server.close();
     } catch (error) {

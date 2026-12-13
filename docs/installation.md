@@ -71,13 +71,27 @@ const lokalnie = createLokalnieMcpServer({
 });
 ```
 
+## 24/7 Linux Homelab Session Resilience
+
+- **Zero-auth indefinite operation:** All `4` `basic` tools and `10` read-only tools work with zero login and never expire.
+- **Passive `Set-Cookie` rotation & live `auth.json` reload:** When authenticated via `auth.json` (not `LOKALNIE_SESSION_COOKIE`), rotated `_ui_key`, `_cmuid`, and `wdctx` cookies from upstream responses are atomically persisted (`0o600`), extending `expiresAt` by 30 days on `_ui_key` rotation. External updates to `auth.json` are detected via file `mtime` and hot-reloaded into memory without restarting the MCP server.
+- **Optional pure-HTTP keep-alive (`LOKALNIE_KEEPALIVE_INTERVAL_MS`):** Setting a positive interval (clamped to a minimum of `900000` ms / `15m`) enables a periodic pure-HTTP `GET /konto/oferty/obserwowane` heartbeat while authenticated and not WAF-blocked.
+- **Expiry & revocation webhook alerts (`LOKALNIE_ALERT_WEBHOOK_URL`):** Sends rate-limited (`6h` min interval per event) non-secret JSON `POST` alerts (`expiry_warning` when `<48h` remain by default, `session_revoked`, `refresh_failed`, `refresh_recovered`) to Telegram, `ntfy`, or Home Assistant webhooks. Only `https://` URLs or loopback `http://` (`localhost`, `127.0.0.1`, `::1`) are allowed; embedded credentials, link-local IPs, and cloud metadata hosts are rejected.
+- **Unattended refresh hook (`LOKALNIE_AUTH_REFRESH_CMD`):** Runs a local executable path or JSON argv array via `execFile` (`shell: false`, no shell metacharacters) with `--platform=allegro_lokalnie`, `--domain=<domain>`, and `--reason=<reason>` on single-flight recovery. Outputs either fresh credentials on stdout or updates `auth.json` directly (empty stdout on exit `0`). Designed for local cookie-export helpers or token brokers — never store raw Allegro passwords or implement CAPTCHA bypasses. Non-secret `autoRefresh` status is surfaced by `get_auth_status` and `check_health`.
+
 ## Environment Variables
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `LOKALNIE_TOOL_MODE` | `full` | Tool profile (`full` = 20 tools, `basic` = 4 zero-auth tools) |
-| `LOKALNIE_SESSION_COOKIE` | — | Pre-authenticated `_ui_key` / Cookie / cURL for headless daemons |
+| `LOKALNIE_SESSION_COOKIE` | — | Pre-authenticated `_ui_key` / Cookie / cURL for headless daemons (overrides `auth.json`) |
 | `LOKALNIE_AUTH_PATH` | `~/.allegro-lokalnie/auth.json` | Persistent session JSON storage path (`0o600`) |
+| `LOKALNIE_AUTH_REFRESH_CMD` | — | Local executable path or JSON argv array run via `execFile` (`shell: false`) for unattended refresh |
+| `LOKALNIE_AUTH_REFRESH_TIMEOUT_MS` | `30000` | Timeout in ms for `LOKALNIE_AUTH_REFRESH_CMD` |
+| `LOKALNIE_AUTH_REFRESH_COOLDOWN_MS` | `1800000` | Cooldown in ms after a failed refresh attempt (`0` disables, positive clamped `>= 1000`) |
+| `LOKALNIE_ALERT_WEBHOOK_URL` | — | `https://` or loopback `http://` webhook URL for `expiry_warning` / revocation / recovery alerts |
+| `LOKALNIE_EXPIRY_ALERT_HOURS` | `48` | Hours before `expiresAt` to emit an `expiry_warning` alert (minimum `1`) |
+| `LOKALNIE_KEEPALIVE_INTERVAL_MS` | — | Pure-HTTP keep-alive heartbeat interval in ms (disabled when unset; min `900000` / `15m`) |
 | `LOKALNIE_PROXY_URL` | — | Optional HTTP(S) proxy URL (credentials redacted from logs/diagnostics) |
 | `LOKALNIE_ALLOW_LIVE_BIDDING` | `false` | Must equal `true` to allow live `PUT /api/offers/biddings/{id}` bids |
 | `LOKALNIE_MAX_BID_PLN` | — | Optional non-overridable global bid cap in PLN |

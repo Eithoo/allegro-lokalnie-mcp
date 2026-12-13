@@ -44,15 +44,41 @@ export interface ProxyResolver {
   }): Promise<string | undefined> | string | undefined;
 }
 
+export type SessionRefreshReason = 'missing' | 'expired' | 'unauthorized' | 'revoked' | 'waf';
+
+export interface SessionRefreshResult {
+  readonly credential: string;
+  readonly userAgent?: string;
+  readonly expiresAtMs?: number;
+}
+
 /**
  * Post-v1 extension seam for unattended credential-based session refresh.
  */
 export interface SessionRefreshProvider {
   refreshSession(context: {
     domain: LokalnieDomain;
-    reason: 'expired' | 'unauthorized' | 'waf';
-  }): Promise<string | undefined>;
+    reason: SessionRefreshReason;
+  }): Promise<string | SessionRefreshResult | undefined>;
 }
+
+/**
+ * Metadata from the HTTP response that triggered a `CookieUpdateListener` invocation.
+ */
+export interface CookieUpdateMeta {
+  readonly statusCode: number;
+  readonly body?: string;
+}
+
+/**
+ * Callback invoked after `Set-Cookie` headers update the in-memory CookieJar.
+ */
+export type CookieUpdateListener = (
+  domain: LokalnieDomain,
+  cookies: Record<string, string>,
+  changedNames: string[],
+  meta?: CookieUpdateMeta
+) => Promise<void> | void;
 
 export interface HttpRequestOptions {
   url: string;
@@ -104,6 +130,7 @@ export interface LokalnieHttpClientConfig {
   proxyUrl?: string;
   proxyResolver?: ProxyResolver;
   sessionRefreshProvider?: SessionRefreshProvider;
+  cookieUpdateListener?: CookieUpdateListener;
   wafCooldownMs?: number;
   maxResponseBytes?: number;
   maxImageBytes?: number;
@@ -944,7 +971,8 @@ export class LokalnieHttpClient {
   private readonly minRequestIntervalMs: number;
   private readonly proxyUrl?: string;
   private readonly proxyResolver?: ProxyResolver;
-  private readonly sessionRefreshProvider?: SessionRefreshProvider;
+  private sessionRefreshProvider?: SessionRefreshProvider;
+  private cookieUpdateListener?: CookieUpdateListener;
   private readonly wafCooldownMs: number;
   private readonly maxResponseBytes: number;
   private readonly maxImageBytes: number;
@@ -975,6 +1003,7 @@ export class LokalnieHttpClient {
     this.proxyUrl = rawProxyUrl ? rawProxyUrl : undefined;
     this.proxyResolver = config.proxyResolver;
     this.sessionRefreshProvider = config.sessionRefreshProvider;
+    this.cookieUpdateListener = config.cookieUpdateListener;
     this.wafCooldownMs = config.wafCooldownMs ?? DEFAULT_WAF_COOLDOWN_MS;
     this.maxResponseBytes = config.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
     this.maxImageBytes = config.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
@@ -1027,6 +1056,20 @@ export class LokalnieHttpClient {
 
   public getSessionRefreshProvider(): SessionRefreshProvider | undefined {
     return this.sessionRefreshProvider;
+  }
+
+  /**
+   * Registers or replaces the session refresh provider hook.
+   */
+  public setSessionRefreshProvider(provider?: SessionRefreshProvider): void {
+    this.sessionRefreshProvider = provider;
+  }
+
+  /**
+   * Registers or clears a listener invoked when response `Set-Cookie` headers update cookies.
+   */
+  public setCookieUpdateListener(listener?: CookieUpdateListener): void {
+    this.cookieUpdateListener = listener;
   }
 
   public getProxyUrl(): string | undefined {
@@ -1229,7 +1272,10 @@ export class LokalnieHttpClient {
         if (!options.skipCookies) {
           const rawSetCookie =
             response.headers['set-cookie'] ?? response.headers['Set-Cookie'];
-          await this.cookieJar.ingestSetCookieHeaders(domain, rawSetCookie);
+          await this.ingestResponseCookies(domain, rawSetCookie, {
+            statusCode: response.statusCode,
+            body: response.body,
+          });
         }
         this.inspectForErrors(response, safeUrl, options.allowRedirectResponse === true);
         return response;
@@ -1401,7 +1447,9 @@ export class LokalnieHttpClient {
       if (!params.skipCookies) {
         const rawSetCookie =
           response.headers['set-cookie'] ?? response.headers['Set-Cookie'];
-        await this.cookieJar.ingestSetCookieHeaders(params.domain, rawSetCookie);
+        await this.ingestResponseCookies(params.domain, rawSetCookie, {
+          statusCode: response.statusCode,
+        });
         const refreshedCookies = await this.cookieJar.getCookieHeader(params.domain);
         const nextHeaders: Record<string, string> = {};
         for (const [k, v] of Object.entries(params.headers)) {
@@ -1565,6 +1613,34 @@ export class LokalnieHttpClient {
       mimeType,
       byteLength: buffer.byteLength,
     };
+  }
+
+  private async ingestResponseCookies(
+    domain: LokalnieDomain,
+    rawSetCookie: string | string[] | undefined,
+    meta?: CookieUpdateMeta
+  ): Promise<void> {
+    const changedNames = await this.cookieJar.ingestSetCookieHeaders(domain, rawSetCookie);
+    if (
+      !this.cookieUpdateListener ||
+      changedNames.length === 0 ||
+      !meta ||
+      meta.statusCode < 200 ||
+      meta.statusCode >= 300
+    ) {
+      return;
+    }
+
+    try {
+      const snapshot = await this.cookieJar.getCookiesSnapshot(domain);
+      await this.cookieUpdateListener(domain, snapshot, Array.from(new Set(changedNames)), meta);
+    } catch (error) {
+      const safeMessage = redactSensitiveText(
+        error instanceof Error ? error.message : String(error),
+        this.proxyUrl
+      );
+      logger.warn(`Cookie update listener failed for ${domain}: ${safeMessage}`);
+    }
   }
 
   private enforceResponseSizeLimit(

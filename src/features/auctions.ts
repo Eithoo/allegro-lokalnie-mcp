@@ -267,6 +267,14 @@ export class AuctionsService {
     listingIdOrUrl: string,
     domain: LokalnieDomain = DEFAULT_DOMAIN
   ): Promise<NormalizedBiddingStatus<LokalnieDomain>> {
+    return this.fetchBiddingStatusInternal(listingIdOrUrl, domain, true);
+  }
+
+  private async fetchBiddingStatusInternal(
+    listingIdOrUrl: string,
+    domain: LokalnieDomain,
+    allowSsrFallbackOnAuthFailure: boolean
+  ): Promise<NormalizedBiddingStatus<LokalnieDomain>> {
     const { domain: effectiveDomain, parsed } = await this.adapter.fetchAndParseOfferPage(
       listingIdOrUrl,
       domain
@@ -283,14 +291,23 @@ export class AuctionsService {
     const ssrBidding = details.bidding;
     const nowMs = this.now();
 
-    if (await this.authManager.isAuthenticatedHint(effectiveDomain)) {
+    if (
+      !allowSsrFallbackOnAuthFailure ||
+      (await this.authManager.isAuthenticatedHint(effectiveDomain))
+    ) {
       try {
         // Hydrate CookieJar & verified userId cleanly on cold start (env or stored session)
-        const authState = await this.authManager.ensureAuthenticatedSession(effectiveDomain);
-        const apiRes = await this.httpClient.requestJson<RawBiddingApiResponse>({
-          url: `https://${effectiveDomain}/api/offers/biddings/${details.id}`,
-          domain: effectiveDomain,
-        });
+        const runAuthedFetch = async (authState: { userId?: string; csrfToken?: string }) => {
+          const apiRes = await this.httpClient.requestJson<RawBiddingApiResponse>({
+            url: `https://${effectiveDomain}/api/offers/biddings/${details.id}`,
+            domain: effectiveDomain,
+          });
+          return { authState, apiRes };
+        };
+
+        const { authState, apiRes } = allowSsrFallbackOnAuthFailure
+          ? await this.authManager.withAuthRetry(effectiveDomain, runAuthedFetch)
+          : await runAuthedFetch(await this.authManager.ensureAuthenticatedSession(effectiveDomain));
 
         const currentUserId = authState.userId;
         const hasExistingBids = Boolean(
@@ -341,7 +358,7 @@ export class AuctionsService {
           isWinning,
         };
       } catch (error) {
-        if (error instanceof LokalnieWafError) {
+        if (!allowSsrFallbackOnAuthFailure || error instanceof LokalnieWafError) {
           throw error;
         }
         const isAuthFailure =
@@ -436,17 +453,22 @@ export class AuctionsService {
       serverCeilingCents = plnToGrosze(parsedCeiling, 'LOKALNIE_MAX_BID_PLN');
     }
 
-    // 2. Live authenticated session & CSRF token required for bidding status and placement
-    const authState = await this.authManager.ensureAuthenticatedSession(domain);
-    const csrfToken = await this.authManager.ensureCsrfToken(domain);
-
-    // 3. Fetch authoritative live bidding status
-    const biddingStatus = await this.getBiddingStatus(params.listingId, domain);
-    if (biddingStatus.source !== 'authenticated_api') {
-      throw new LokalnieAuthError(
-        `Authenticated bidding API access is required to place or simulate bids on ${domain}.`
-      );
-    }
+    // 2-3. Live authenticated session, CSRF token & authoritative live bidding status
+    // (single-flight retry once on auth failure BEFORE submitting live PUT mutation)
+    const { authState, csrfToken, biddingStatus } = await this.authManager.withAuthRetry(
+      domain,
+      async (session) => {
+        const token = await this.authManager.ensureCsrfToken(domain);
+        const status = await this.fetchBiddingStatusInternal(params.listingId, domain, false);
+        if (status.source !== 'authenticated_api') {
+          throw new LokalnieAuthError(
+            `Authenticated bidding API access is required to place or simulate bids on ${domain}.`
+          );
+        }
+        return { authState: session, csrfToken: token, biddingStatus: status };
+      },
+      { allowRetryOnAuthFailure: true }
+    );
 
     const offerIdemKey = rawIdemKey && !dryRun
       ? `live:${domain}:${biddingStatus.offerId}:${rawIdemKey}`
@@ -549,6 +571,7 @@ export class AuctionsService {
       domain,
       json: { price_cents: bidAmountCents },
       maxRetries: 0,
+      followRedirect: false,
       headers: {
         'X-CSRF-Token': csrfToken,
         Accept: 'application/json',
