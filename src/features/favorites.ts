@@ -121,69 +121,84 @@ export class FavoritesService {
   ): Promise<ToggleFavoriteResult<LokalnieDomain>> {
     const ident = parseListingIdOrUrl(listingIdOrUrl);
     const targetDomain = ident.detectedDomain ?? domain;
-    await this.authManager.ensureAuthenticatedSession(targetDomain);
-    const csrfToken = await this.authManager.ensureCsrfToken(targetDomain);
+    let resolved: { offerId: string; domain: LokalnieDomain } | undefined = ident.uuid
+      ? { offerId: ident.uuid, domain: targetDomain }
+      : undefined;
 
-    const resolved = await this.resolveOfferUuid(listingIdOrUrl, targetDomain);
+    return this.authManager.withAuthRetry(targetDomain, async () => {
+      const csrfToken = await this.authManager.ensureCsrfToken(targetDomain);
+      if (!resolved) {
+        resolved = await this.resolveOfferUuid(listingIdOrUrl, targetDomain);
+      }
 
-    try {
-      const gqlRes = await this.httpClient.requestJson<
-        GraphqlMutationResponse<{ setFollowing?: { state?: boolean } | null }>
-      >({
-        url: `https://${resolved.domain}/mobile_api`,
-        method: 'POST',
-        domain: resolved.domain,
-        json: {
-          operationName: 'setFollowing',
-          query: SET_FOLLOWING_MUTATION,
-          variables: {
-            offerId: resolved.offerId,
-            state,
+      try {
+        const gqlRes = await this.httpClient.requestJson<
+          GraphqlMutationResponse<{ setFollowing?: { state?: boolean } | null }>
+        >({
+          url: `https://${resolved.domain}/mobile_api`,
+          method: 'POST',
+          domain: resolved.domain,
+          json: {
+            operationName: 'setFollowing',
+            query: SET_FOLLOWING_MUTATION,
+            variables: {
+              offerId: resolved.offerId,
+              state,
+            },
           },
-        },
-        headers: {
-          'X-CSRF-Token': csrfToken,
-          Accept: 'application/json',
-        },
-      });
+          headers: {
+            'X-CSRF-Token': csrfToken,
+            Accept: 'application/json',
+          },
+        });
 
-      if (!gqlRes.errors?.length && gqlRes.data?.setFollowing !== undefined) {
+        if (!gqlRes.errors?.length && gqlRes.data?.setFollowing !== undefined) {
+          return {
+            platform: 'allegro_lokalnie',
+            domain: resolved.domain,
+            listingId: resolved.offerId,
+            favorited: gqlRes.data.setFollowing?.state ?? state,
+          };
+        }
+      } catch (error) {
+        if (error instanceof LokalnieWafError || error instanceof LokalnieAuthError) {
+          throw error;
+        }
+        if (error instanceof LokalnieApiError && (error.statusCode === 401 || error.statusCode === 403)) {
+          throw new LokalnieAuthError(
+            `Authentication failed while updating watchlist via /mobile_api (HTTP ${error.statusCode}).`
+          );
+        }
+        // Fall through to verified REST endpoint fallback on non-auth/non-WAF failure
+      }
+
+      try {
+        const restRes = await this.httpClient.requestJson<{ state?: boolean }>({
+          url: `https://${resolved.domain}/api/offers/${resolved.offerId}/follow`,
+          method: 'PUT',
+          domain: resolved.domain,
+          json: { state },
+          headers: {
+            'X-CSRF-Token': csrfToken,
+            Accept: 'application/json',
+          },
+        });
+
         return {
           platform: 'allegro_lokalnie',
           domain: resolved.domain,
           listingId: resolved.offerId,
-          favorited: gqlRes.data.setFollowing?.state ?? state,
+          favorited: typeof restRes?.state === 'boolean' ? restRes.state : state,
         };
-      }
-    } catch (error) {
-      if (error instanceof LokalnieWafError || error instanceof LokalnieAuthError) {
+      } catch (error) {
+        if (error instanceof LokalnieApiError && (error.statusCode === 401 || error.statusCode === 403)) {
+          throw new LokalnieAuthError(
+            `Authentication failed while updating watchlist via REST fallback (HTTP ${error.statusCode}).`
+          );
+        }
         throw error;
       }
-      if (error instanceof LokalnieApiError && (error.statusCode === 401 || error.statusCode === 403)) {
-        throw new LokalnieAuthError(
-          `Authentication failed while updating watchlist via /mobile_api (HTTP ${error.statusCode}).`
-        );
-      }
-      // Fall through to verified REST endpoint fallback on non-auth/non-WAF failure
-    }
-
-    const restRes = await this.httpClient.requestJson<{ state?: boolean }>({
-      url: `https://${resolved.domain}/api/offers/${resolved.offerId}/follow`,
-      method: 'PUT',
-      domain: resolved.domain,
-      json: { state },
-      headers: {
-        'X-CSRF-Token': csrfToken,
-        Accept: 'application/json',
-      },
     });
-
-    return {
-      platform: 'allegro_lokalnie',
-      domain: resolved.domain,
-      listingId: resolved.offerId,
-      favorited: typeof restRes?.state === 'boolean' ? restRes.state : state,
-    };
   }
 
   public async addFavorite(
@@ -239,38 +254,49 @@ export class FavoritesService {
       throw new LokalnieError('Saved search ID cannot be empty.', 'INVALID_PARAMETERS');
     }
 
-    await this.authManager.ensureAuthenticatedSession(domain);
-    const csrfToken = await this.authManager.ensureCsrfToken(domain);
+    return this.authManager.withAuthRetry(domain, async () => {
+      const csrfToken = await this.authManager.ensureCsrfToken(domain);
 
-    const gqlRes = await this.httpClient.requestJson<
-      GraphqlMutationResponse<{ unfollowSearch?: boolean | null }>
-    >({
-      url: `https://${domain}/mobile_api`,
-      method: 'POST',
-      domain,
-      json: {
-        operationName: 'unfollowSearch',
-        query: UNFOLLOW_SEARCH_MUTATION,
-        variables: { followedSearchId: trimmedId },
-      },
-      headers: {
-        'X-CSRF-Token': csrfToken,
-        Accept: 'application/json',
-      },
+      let gqlRes: GraphqlMutationResponse<{ unfollowSearch?: boolean | null }>;
+      try {
+        gqlRes = await this.httpClient.requestJson<
+          GraphqlMutationResponse<{ unfollowSearch?: boolean | null }>
+        >({
+          url: `https://${domain}/mobile_api`,
+          method: 'POST',
+          domain,
+          json: {
+            operationName: 'unfollowSearch',
+            query: UNFOLLOW_SEARCH_MUTATION,
+            variables: { followedSearchId: trimmedId },
+          },
+          headers: {
+            'X-CSRF-Token': csrfToken,
+            Accept: 'application/json',
+          },
+        });
+      } catch (error) {
+        if (error instanceof LokalnieApiError && (error.statusCode === 401 || error.statusCode === 403)) {
+          throw new LokalnieAuthError(
+            `Authentication failed while removing saved search via /mobile_api (HTTP ${error.statusCode}).`
+          );
+        }
+        throw error;
+      }
+
+      if (gqlRes.errors && gqlRes.errors.length > 0) {
+        throw new LokalnieError(
+          `Failed to remove saved search "${trimmedId}": ${gqlRes.errors.map((e) => e.message).join('; ')}`,
+          'UPSTREAM_API_ERROR'
+        );
+      }
+
+      return {
+        platform: 'allegro_lokalnie',
+        domain,
+        searchId: trimmedId,
+        removed: gqlRes.data?.unfollowSearch !== false,
+      };
     });
-
-    if (gqlRes.errors && gqlRes.errors.length > 0) {
-      throw new LokalnieError(
-        `Failed to remove saved search "${trimmedId}": ${gqlRes.errors.map((e) => e.message).join('; ')}`,
-        'UPSTREAM_API_ERROR'
-      );
-    }
-
-    return {
-      platform: 'allegro_lokalnie',
-      domain,
-      searchId: trimmedId,
-      removed: gqlRes.data?.unfollowSearch !== false,
-    };
   }
 }

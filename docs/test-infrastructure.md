@@ -2,7 +2,7 @@
 
 `allegro-lokalnie-mcp` uses **Vitest** (`vitest.config.ts`) across a 4-tier offline-safe verification architecture backed by `18` PII-sanitized real HTML & JSON fixtures in `tests/fixtures/`.
 
-## Test Suites (`13` files)
+## Test Suites (`14` Suites / `109` Tests)
 
 ### Tier 1 — Unit & Fixture Contract Tests
 - `tests/unit/m1-foundation.test.ts`: Domain config, 2-segment category resolution, currency conversions, word-boundary keyword folding, Polish price/bidder/grosze/auction timing math.
@@ -16,6 +16,7 @@
 
 ### Tier 2 — Concurrency, Idempotency & Hardening Gates
 - `tests/unit/concurrency-idempotency.test.ts`: Real local HTTP server socket cap check (`peakConnections <= 2`), non-GET zero-retry proof, concurrent in-flight `placeBid` deduplication (`1 PUT`), and concurrent `AuthStorage` writes.
+- `tests/unit/session-resilience.test.ts`: Passive `Set-Cookie` (`_ui_key`, `_cmuid`, `wdctx`) persistence, `auth.json` `mtime` hot-reload, single-flight `withAuthRetry` recovery & cooldown gating, `ExecFileSessionRefreshProvider` (`shell: false`), `SessionAlertNotifier` SSRF/rate-limiting, pure-HTTP keep-alive clamping (`>= 900000` ms), and non-secret `autoRefresh` telemetry.
 - `tests/unit/security-hardening.test.ts`: SSRF/DNS IPv4/IPv6 private IP blocking, regex secret redaction across logs/errors, file permissions, and bidding ceiling policies.
 - `tests/unit/code-quality.test.ts`: TypeScript AST zero-`var` enforcement across `src/**/*.ts` and `dist/index.js`, acyclic leaf dependency checks, and cross-file engine/version parity.
 

@@ -9,7 +9,9 @@
 
 import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { LokalnieAdapter } from './adapters/lokalnie.js';
+import { SessionAlertNotifier } from './auth/alerts.js';
 import { AuthManager } from './auth/manager.js';
+import { createDefaultRefreshProviderFromEnv } from './auth/refresh-providers.js';
 import { AuthStorage } from './auth/storage.js';
 import { DEFAULT_DOMAIN, type LokalnieDomain } from './config/domains.js';
 import { resolveToolMode, type LokalnieToolMode } from './config/tool-mode.js';
@@ -48,6 +50,8 @@ export interface LokalnieMcpServerOptions {
   proxyUrl?: string;
   proxyResolver?: ProxyResolver;
   sessionRefreshProvider?: SessionRefreshProvider;
+  alertNotifier?: SessionAlertNotifier;
+  enableKeepAlive?: boolean;
 }
 
 export interface LokalnieMcpServerContext {
@@ -115,25 +119,37 @@ export function createLokalnieMcpServer(
     );
   }
 
+  const defaultDomain = options.defaultDomain ?? DEFAULT_DOMAIN;
   const ownsHttpClient = !options.httpClient;
+  const resolvedSessionRefreshProvider =
+    options.sessionRefreshProvider ??
+    options.httpClientConfig?.sessionRefreshProvider ??
+    (ownsHttpClient ? createDefaultRefreshProviderFromEnv() : undefined);
+
   const httpClient =
     options.httpClient ??
     new LokalnieHttpClient({
       ...options.httpClientConfig,
       ...(options.proxyUrl !== undefined ? { proxyUrl: options.proxyUrl } : {}),
       ...(options.proxyResolver ? { proxyResolver: options.proxyResolver } : {}),
-      ...(options.sessionRefreshProvider
-        ? { sessionRefreshProvider: options.sessionRefreshProvider }
+      ...(resolvedSessionRefreshProvider
+        ? { sessionRefreshProvider: resolvedSessionRefreshProvider }
         : {}),
     });
 
   const authStorage = options.authStorage ?? new AuthStorage(options.authFilePath);
-  const authManager = options.authManager ?? new AuthManager(httpClient, authStorage);
+  const alertNotifier = options.alertNotifier ?? new SessionAlertNotifier();
+  const authManager =
+    options.authManager ??
+    new AuthManager(httpClient, {
+      storage: authStorage,
+      alertNotifier,
+    });
   const adapter =
     options.adapter ??
     new LokalnieAdapter({
       httpClient,
-      defaultDomain: options.defaultDomain ?? DEFAULT_DOMAIN,
+      defaultDomain,
       authManager,
     });
   const auctionsService =
@@ -178,7 +194,11 @@ export function createLokalnieMcpServer(
       registerAuctionTools(registrationTarget, auctionsService, { mode: 'basic', toolPrefix });
     } else {
       // 20 full v1 tools: 1 health + 6 search/browse + 4 auth + 5 favorites + 4 auctions
-      registerHealthTools(registrationTarget, { httpClient, authStorage, toolMode }, { toolPrefix });
+      registerHealthTools(
+        registrationTarget,
+        { httpClient, authStorage, toolMode, authManager },
+        { toolPrefix }
+      );
       registerSearchTools(registrationTarget, adapter, { mode: 'full', toolPrefix });
       registerAuthTools(registrationTarget, authManager, { toolPrefix });
       registerFavoritesTools(registrationTarget, favoritesService, { toolPrefix });
@@ -190,11 +210,16 @@ export function createLokalnieMcpServer(
         registeredHandles[i]!.remove();
       }
     } finally {
+      authManager.stopKeepAlive();
       if (ownsHttpClient) {
         httpClient.destroy();
       }
     }
     throw error;
+  }
+
+  if (options.enableKeepAlive !== false) {
+    authManager.startKeepAlive(undefined, defaultDomain);
   }
 
   return {
@@ -208,6 +233,7 @@ export function createLokalnieMcpServer(
     auctionsService,
     favoritesService,
     destroy: () => {
+      authManager.stopKeepAlive();
       if (ownsHttpClient) {
         httpClient.destroy();
       }
