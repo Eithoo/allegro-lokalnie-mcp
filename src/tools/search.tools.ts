@@ -315,7 +315,7 @@ export function registerSearchTools(
     {
       title: 'Search Listings (Basic)',
       description:
-        'Fast, token-efficient Allegro Lokalnie search (zero-auth) by keyword(s), price range (with automatic currency conversion), category preset, location, and offer type. Defaults source="lokalnie" to filter out commercial Allegro B2C clutter.',
+        '[No login required] Fast, token-efficient Allegro Lokalnie search by keyword(s), price range (with automatic currency conversion), category preset, location, and offer type. Defaults source="lokalnie" to filter out commercial Allegro B2C clutter.',
       inputSchema: {
         query: z.string().optional().describe('Search keywords (e.g. "thinkpad t480", "rtx 3060")'),
         queries: z
@@ -418,7 +418,7 @@ export function registerSearchTools(
       {
         title: 'Search Listings (Advanced)',
         description:
-          'Advanced Allegro Lokalnie search (zero-auth) with full filtering: condition (new, very_good, used, damaged), offer_type, source, location radius, seller_type, exclude_promoted, title_only, keyword boundary filters, deep detail enrichment, and base64 image inspection.',
+          '[No login required] Advanced Allegro Lokalnie search with full filtering: condition (new, very_good, used, damaged), offer_type, source, location radius, seller_type, exclude_promoted, title_only, keyword boundary filters, deep detail enrichment, and base64 image inspection.',
         inputSchema: {
           query: z.string().optional().describe('Search keywords'),
           queries: z
@@ -564,7 +564,7 @@ export function registerSearchTools(
     {
       title: 'Get Listing Details',
       description:
-        'Retrieve full details for an Allegro Lokalnie listing by offer UUID, slug, or URL (zero-auth), including description, parameters, photos, delivery options, seller details, and SSR bidding state.',
+        '[No login required] Retrieve full details for an Allegro Lokalnie listing by offer UUID, slug, or URL, including description, parameters, photos, delivery options, seller details, and SSR bidding state.',
       inputSchema: {
         listing_id: z
           .string()
@@ -613,7 +613,7 @@ export function registerSearchTools(
       {
         title: 'Get Seller Listings',
         description:
-          'Retrieve all active listings published by an Allegro Lokalnie seller (by username, Client:<id>, or /uzytkownik/<handle> URL), with optional B2C CompanyDetails lookup.',
+          '[No login required] Retrieve all active listings published by an Allegro Lokalnie seller (by username, Client:<id>, or /uzytkownik/<handle> URL), with optional B2C CompanyDetails lookup.',
         inputSchema: {
           user_id: z
             .union([z.string().trim().min(1), z.number().int().positive()])
@@ -651,7 +651,7 @@ export function registerSearchTools(
       {
         title: 'Get Similar Listings',
         description:
-          'Retrieve similar active listings from GET /api/similar_offers for an Allegro Lokalnie offer UUID, slug, or URL (zero-auth).',
+          '[No login required] Retrieve similar active listings from GET /api/similar_offers for an Allegro Lokalnie offer UUID, slug, or URL.',
         inputSchema: {
           listing_id: z
             .string()
@@ -689,7 +689,7 @@ export function registerSearchTools(
       {
         title: 'Suggest Locations and Categories',
         description:
-          'Query Allegro Lokalnie public autocomplete (GraphQL /mobile_api citiesSuggestions & searchSuggestions) to resolve valid Polish city slugs and category paths before searching.',
+          '[No login required] Query Allegro Lokalnie public autocomplete (GraphQL /mobile_api citiesSuggestions & searchSuggestions) to resolve valid Polish city slugs and category paths before searching.',
         inputSchema: {
           phrase: z.string().min(1).describe('City prefix or search keyword (e.g. "Warsz", "thinkpad")'),
           type: z

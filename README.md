@@ -76,32 +76,46 @@ src/
 
 ## 🧰 Complete Tool Catalog (`4` Basic / `20` Full)
 
-Set `--tool-mode basic` (`LOKALNIE_TOOL_MODE=basic`) for a compact, zero-auth monitoring surface (`4` read-only tools), or use the default `full` profile (`20` tools):
+All **10 public tools** work immediately without logging in; use the default `full` profile (`20` tools) or `--tool-mode basic` (`LOKALNIE_TOOL_MODE=basic`) for `4` zero-auth monitoring tools.
 
-| Tool | `basic` | Auth Required | Purpose |
-| :--- | :---: | :---: | :--- |
-| `check_health` | — | No | Server health, Node runtime, masked proxy URL, WAF status & optional 3s reachability probe |
-| `search_listings_basic` | Yes | No | Token-efficient C2C search (`source="lokalnie"` default, `queries[]` batching, currency conversion) |
-| `search_listings` | — | No | Full filtering (`condition`, `distance_km`, `exclude_promoted`, `title_only`, details & base64 images) |
-| `get_listing_details` | Yes | No | Complete offer details by UUID, slug, or URL (description, specs, delivery, photos & SSR bidding) |
-| `get_seller_listings` | — | No | Seller storefront (`/uzytkownik/<handle>`, safe `Client%3A...` encoding & B2C `CompanyDetails`) |
-| `get_similar_listings` | — | No | Related offers from `GET /api/similar_offers` |
-| `suggest_locations_and_categories` | — | No | City slugs (`citiesSuggestions`) & category search autocomplete (`searchSuggestions`) |
-| `discover_ending_auctions` | Yes | No | Sweeps narrow 2-segment leaf categories (`typ=licytacja`) & sorts active auctions soonest first |
-| `get_bidding_status` | Yes | No* | Anonymous SSR countdown & `+1.00 PLN` min bid; upgrades to `/api/offers/biddings/{id}` when authed |
-| `place_bid` | — | Yes | 6-layer guarded bid engine (`dry_run: true` default) |
-| `list_my_bids` | — | Yes | Active auction bids (`/konto/oferty/licytuje`) and won purchases (`/konto/oferty/kupione`) |
-| `login_start` | — | No | OAuth URL + browser `_ui_key` / `Cookie` / `cURL` import guide |
-| `login_complete` | — | No | Verifies session via `current_user.id` and saves `0600` credentials |
-| `get_auth_status` | — | No | Non-secret session status (`env` / `stored` / `none`) + optional remote check |
-| `logout` | — | No | Clears in-memory jar and saved session for domain |
-| `list_favorites` | — | Yes | Observed listings from `/konto/oferty/obserwowane` |
-| `add_favorite` | — | Yes | Follow offer (`setFollowing` GraphQL mutation + REST fallback) |
-| `remove_favorite` | — | Yes | Unfollow offer (`setFollowing` / `PUT /api/offers/{id}/follow`) |
-| `list_saved_searches` | — | Yes | Saved search alerts from `/konto/wyszukiwania/obserwowane` |
-| `remove_saved_search` | — | Yes | Unfollow saved search via GraphQL `unfollowSearch` |
+### 🌐 Public Tools — No Login Required (Default)
 
-*\*`get_bidding_status` automatically uses SSR HTML when unauthenticated (`anonymous_ssr`) and upgrades to `GET /api/offers/biddings/{id}` (`authenticated_api`) when logged in. `get_auth_status` (`src/tools/auth.tools.ts`) and `check_health` (`src/tools/health.tools.ts`) also report non-secret `autoRefresh` telemetry (configured refresh mode, cooldown state, masked webhook status, keep-alive state, and manual-intervention flags).*
+| Tool | `basic` | Purpose |
+| :--- | :---: | :--- |
+| `search_listings_basic` | Yes | Token-efficient C2C search (`source="lokalnie"` default, `queries[]` batching, currency conversion) |
+| `search_listings` | — | Full filtering (`condition`, `distance_km`, `exclude_promoted`, `title_only`, details & base64 images) |
+| `get_listing_details` | Yes | Complete offer details by UUID, slug, or URL (description, specs, delivery, photos & SSR bidding) |
+| `get_seller_listings` | — | Seller storefront (`/uzytkownik/<handle>`, safe `Client%3A...` encoding & B2C `CompanyDetails`) |
+| `get_similar_listings` | — | Related offers from `GET /api/similar_offers` |
+| `suggest_locations_and_categories` | — | City slugs (`citiesSuggestions`) & category search autocomplete (`searchSuggestions`) |
+| `discover_ending_auctions` | Yes | Sweeps narrow 2-segment leaf categories (`typ=licytacja`) & sorts active auctions soonest first |
+| `get_bidding_status`* | Yes | Anonymous SSR countdown & `+1.00 PLN` min bid; upgrades to `/api/offers/biddings/{id}` when authed |
+| `check_health` | — | Server health, Node runtime, masked proxy URL, WAF status & optional 3s reachability probe |
+| `get_auth_status` | — | Non-secret session status (`env` / `stored` / `none`) + optional remote check |
+
+*\*`get_bidding_status` uses anonymous SSR HTML fallback (`anonymous_ssr`) by default and automatically enriches via `GET /api/offers/biddings/{id}` (`authenticated_api`) when logged in. `get_auth_status` (`src/tools/auth.tools.ts`) and `check_health` (`src/tools/health.tools.ts`) also report non-secret `autoRefresh` telemetry (configured refresh mode, cooldown state, masked webhook status, keep-alive state, and manual-intervention flags).*
+
+### 🔐 Account Tools — Login Required
+
+Requires an authenticated `_ui_key` session (`login_complete` or `LOKALNIE_SESSION_COOKIE`):
+
+| Tool | `basic` | Purpose |
+| :--- | :---: | :--- |
+| `list_favorites` | — | Observed listings from `/konto/oferty/obserwowane` |
+| `add_favorite` | — | Follow offer (`setFollowing` GraphQL mutation + REST fallback) |
+| `remove_favorite` | — | Unfollow offer (`setFollowing` / `PUT /api/offers/{id}/follow`) |
+| `list_saved_searches` | — | Saved search alerts from `/konto/wyszukiwania/obserwowane` |
+| `remove_saved_search` | — | Unfollow saved search via GraphQL `unfollowSearch` |
+| `list_my_bids` | — | Active auction bids (`/konto/oferty/licytuje`) and won purchases (`/konto/oferty/kupione`) |
+| `place_bid` | — | 6-layer guarded bid engine (`dry_run: true` default) |
+
+### 🔑 Session Setup Tools (Optional — Only Needed for Account Tools)
+
+| Tool | `basic` | Purpose |
+| :--- | :---: | :--- |
+| `login_start` | — | OAuth URL + browser `_ui_key` / `Cookie` / `cURL` import guide |
+| `login_complete` | — | Verifies session via `current_user.id` and saves `0600` credentials |
+| `logout` | — | Clears in-memory jar and saved session for domain |
 
 ---
 

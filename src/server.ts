@@ -68,6 +68,41 @@ export interface LokalnieMcpServerContext {
 }
 
 /**
+ * Builds MCP server instructions clearly separating public zero-auth tools
+ * from authenticated account and session-setup tools.
+ */
+export function buildServerInstructions(toolMode: LokalnieToolMode, toolPrefix = ''): string {
+  const prefix = normalizeToolPrefix(toolPrefix);
+
+  if (toolMode === 'basic') {
+    return [
+      'Allegro Lokalnie MCP server (`basic` mode, 4 tools).',
+      'No login required: ALL 4 exposed tools work publicly without authentication by default — call them directly:',
+      `- ${prefix}search_listings_basic`,
+      `- ${prefix}get_listing_details`,
+      `- ${prefix}discover_ending_auctions`,
+      `- ${prefix}get_bidding_status (uses anonymous SSR by default; automatically enriches if authenticated)`,
+    ].join('\n');
+  }
+
+  return [
+    'Allegro Lokalnie MCP server (`full` mode, 20 tools).',
+    '',
+    '1. Public / No login required (default — call directly without `login_*`):',
+    `- ${prefix}search_listings_basic, ${prefix}search_listings, ${prefix}get_listing_details, ${prefix}get_seller_listings, ${prefix}get_similar_listings, ${prefix}suggest_locations_and_categories`,
+    `- ${prefix}discover_ending_auctions, ${prefix}get_bidding_status (SSR fallback anonymous; auto-enriches if logged in)`,
+    `- ${prefix}check_health, ${prefix}get_auth_status`,
+    '',
+    `2. Account / Requires login (\`_ui_key\` via \`${prefix}login_complete\` or \`LOKALNIE_SESSION_COOKIE\`):`,
+    `- ${prefix}list_favorites, ${prefix}add_favorite, ${prefix}remove_favorite, ${prefix}list_saved_searches, ${prefix}remove_saved_search`,
+    `- ${prefix}list_my_bids, ${prefix}place_bid`,
+    '',
+    '3. Session setup (optional — only needed for account/login-required tools):',
+    `- ${prefix}login_start, ${prefix}login_complete, ${prefix}logout`,
+  ].join('\n');
+}
+
+/**
  * Instantiates a standalone `McpServer` or composes Allegro Lokalnie tools onto
  * a host `options.server` with optional `toolPrefix` and atomic rollback.
  */
@@ -124,10 +159,15 @@ export function createLokalnieMcpServer(
 
   const server =
     options.server ??
-    new McpServer({
-      name: 'allegro-lokalnie-mcp',
-      version: SERVER_VERSION,
-    });
+    new McpServer(
+      {
+        name: 'allegro-lokalnie-mcp',
+        version: SERVER_VERSION,
+      },
+      {
+        instructions: buildServerInstructions(toolMode, toolPrefix),
+      }
+    );
 
   const registeredHandles: RegisteredTool[] = [];
   const registrationTarget = options.server

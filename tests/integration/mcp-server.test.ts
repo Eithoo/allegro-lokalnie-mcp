@@ -5,7 +5,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HttpRequester } from '../../src/http/client.js';
-import { createLokalnieMcpServer } from '../../src/server.js';
+import { buildServerInstructions, createLokalnieMcpServer } from '../../src/server.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const FIXTURES_DIR = path.join(ROOT_DIR, 'tests', 'fixtures');
@@ -51,9 +51,14 @@ describe('Integration — Full & Basic MCP Server Tool Surface over InMemoryTran
     await client.connect(cT);
 
     try {
+      const instructions = client.getInstructions() ?? '';
+      expect(instructions).toMatch(/no login required/i);
+      expect(instructions).not.toMatch(/login_start|login_complete/i);
+
       const listed = await client.listTools();
       expect(listed.tools).toHaveLength(4);
       for (const tool of listed.tools) {
+        expect(tool.description ?? '').toMatch(/^\[No login required/);
         expect(tool.annotations).toMatchObject({
           readOnlyHint: true,
           destructiveHint: false,
@@ -114,8 +119,41 @@ describe('Integration — Full & Basic MCP Server Tool Surface over InMemoryTran
     await client.connect(cT);
 
     try {
+      const instructions = client.getInstructions() ?? '';
+      expect(instructions).toContain('Public / No login required');
+      expect(instructions).toContain('Requires login');
+      expect(instructions).toContain('Session setup');
+
       const listed = await client.listTools();
       expect(listed.tools).toHaveLength(20);
+
+      const descriptionsByName = new Map(listed.tools.map((t) => [t.name, t.description ?? '']));
+      const expectedPrefixes: Record<string, string> = {
+        search_listings_basic: '[No login required]',
+        search_listings: '[No login required]',
+        get_listing_details: '[No login required]',
+        get_seller_listings: '[No login required]',
+        get_similar_listings: '[No login required]',
+        suggest_locations_and_categories: '[No login required]',
+        discover_ending_auctions: '[No login required]',
+        check_health: '[No login required]',
+        get_auth_status: '[No login required]',
+        get_bidding_status: '[No login required; auto-enriches if logged in]',
+        list_favorites: '[Requires login]',
+        add_favorite: '[Requires login]',
+        remove_favorite: '[Requires login]',
+        list_saved_searches: '[Requires login]',
+        remove_saved_search: '[Requires login]',
+        place_bid: '[Requires login]',
+        list_my_bids: '[Requires login]',
+        login_start: '[Auth setup',
+        login_complete: '[Auth setup',
+        logout: '[Auth setup',
+      };
+      expect([...descriptionsByName.keys()].sort()).toEqual(Object.keys(expectedPrefixes).sort());
+      for (const [name, prefix] of Object.entries(expectedPrefixes)) {
+        expect(descriptionsByName.get(name)?.startsWith(prefix)).toBe(true);
+      }
 
       const byName = new Map(listed.tools.map((t) => [t.name, t.annotations]));
       expect(byName.get('place_bid')).toMatchObject({
@@ -148,6 +186,15 @@ describe('Integration — Full & Basic MCP Server Tool Surface over InMemoryTran
       expect((unauthFav.content as Array<{ text: string }>)[0]!.text).toContain(
         'LOKALNIE_AUTH_ERROR'
       );
+
+      const prefixedBasic = buildServerInstructions('basic', 'al_');
+      expect(prefixedBasic).toContain('al_search_listings_basic');
+      expect(prefixedBasic).toContain('al_get_bidding_status');
+      const prefixedNoUnderscore = buildServerInstructions('basic', 'al');
+      expect(prefixedNoUnderscore).toContain('alsearch_listings_basic');
+      const prefixedFull = buildServerInstructions('full', 'al_');
+      expect(prefixedFull).toContain('al_login_complete');
+      expect(prefixedFull).toContain('al_place_bid');
     } finally {
       await client.close().catch(() => undefined);
       await ctx.server.close().catch(() => undefined);

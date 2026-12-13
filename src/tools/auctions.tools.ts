@@ -38,7 +38,7 @@ export function registerAuctionTools(
     {
       title: 'Discover Ending Auctions',
       description:
-        'Zero-auth sweep across narrow 2-segment leaf categories (or search queries) to find active Allegro Lokalnie auctions (licytacja) closing soon within max_minutes_left, sorted soonest-ending first.',
+        '[No login required] Sweep across narrow 2-segment leaf categories (or search queries) to find active Allegro Lokalnie auctions (licytacja) closing soon within max_minutes_left, sorted soonest-ending first.',
       inputSchema: {
         category: z
           .union([z.number(), z.string()])
@@ -115,7 +115,7 @@ export function registerAuctionTools(
     {
       title: 'Get Bidding Status',
       description:
-        'Retrieve current auction price, minimal next valid bid (+1.00 PLN or current price on 0 bids), bidder/bid counts, and exact end countdown. Works zero-auth via SSR fallback and automatically upgrades to GET /api/offers/biddings/{id} when authenticated.',
+        '[No login required; auto-enriches if logged in] Retrieve current auction price, minimal next valid bid (+1.00 PLN or current price on 0 bids), bidder/bid counts, and exact end countdown via SSR fallback, automatically upgrading to GET /api/offers/biddings/{id} when authenticated.',
       inputSchema: {
         listing_id: z
           .string()
@@ -143,7 +143,7 @@ export function registerAuctionTools(
       {
         title: 'Place Auction Bid',
         description:
-          'Guarded bid placement on an Allegro Lokalnie auction. Defaults to dry_run=true (simulates checks cleanly without spending money), requires max_price_limit_pln, skips if already winning (skip_if_winning=true), validates integer grosze increments, and requires LOKALNIE_ALLOW_LIVE_BIDDING=true for live PUT execution.',
+          '[Requires login] Guarded bid placement on an Allegro Lokalnie auction. Defaults to dry_run=true (simulates checks cleanly without spending money), requires max_price_limit_pln, skips if already winning (skip_if_winning=true), validates integer grosze increments, and requires LOKALNIE_ALLOW_LIVE_BIDDING=true for live PUT execution.',
         inputSchema: {
           listing_id: z
             .string()
@@ -208,7 +208,7 @@ export function registerAuctionTools(
       {
         title: 'List My Bids',
         description:
-          "List the authenticated user's active auction bids (/konto/oferty/licytuje) and won purchases (/konto/oferty/kupione).",
+          "[Requires login] List the authenticated user's active auction bids (/konto/oferty/licytuje) and won purchases (/konto/oferty/kupione).",
         inputSchema: {
           include_won: z
             .boolean()

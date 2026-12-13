@@ -25,7 +25,7 @@ export function registerFavoritesTools(
     {
       title: 'List Favorites',
       description:
-        "List the authenticated user's observed/favorited Allegro Lokalnie listings (/konto/oferty/obserwowane).",
+        "[Requires login] List the authenticated user's observed/favorited Allegro Lokalnie listings (/konto/oferty/obserwowane).",
       inputSchema: {
         domain: z.string().default(DEFAULT_DOMAIN).describe('Allegro Lokalnie domain'),
         limit: z.number().int().min(1).max(50).default(20).describe('Max observed listings (default: 20)'),
@@ -48,7 +48,7 @@ export function registerFavoritesTools(
     `${prefix}add_favorite`,
     {
       title: 'Add Favorite',
-      description: "Add an Allegro Lokalnie listing to the authenticated user's watchlist.",
+      description: "[Requires login] Add an Allegro Lokalnie listing to the authenticated user's watchlist.",
       inputSchema: {
         listing_id: z
           .string()
@@ -74,7 +74,7 @@ export function registerFavoritesTools(
     `${prefix}remove_favorite`,
     {
       title: 'Remove Favorite',
-      description: "Remove an Allegro Lokalnie listing from the authenticated user's watchlist.",
+      description: "[Requires login] Remove an Allegro Lokalnie listing from the authenticated user's watchlist.",
       inputSchema: {
         listing_id: z
           .string()
@@ -101,7 +101,7 @@ export function registerFavoritesTools(
     {
       title: 'List Saved Searches',
       description:
-        "List the authenticated user's saved search subscriptions (/konto/wyszukiwania/obserwowane).",
+        "[Requires login] List the authenticated user's saved search subscriptions (/konto/wyszukiwania/obserwowane).",
       inputSchema: {
         domain: z.string().default(DEFAULT_DOMAIN).describe('Allegro Lokalnie domain'),
         limit: z.number().int().min(1).max(50).default(20).describe('Max saved searches (default: 20)'),
@@ -125,7 +125,7 @@ export function registerFavoritesTools(
     {
       title: 'Remove Saved Search',
       description:
-        'Unfollow/remove an authenticated saved search subscription via GraphQL unfollowSearch.',
+        '[Requires login] Unfollow/remove an authenticated saved search subscription via GraphQL unfollowSearch.',
       inputSchema: {
         search_id: z.string().min(1).describe('Saved search BinaryId from list_saved_searches'),
         domain: z.string().default(DEFAULT_DOMAIN).describe('Allegro Lokalnie domain'),
