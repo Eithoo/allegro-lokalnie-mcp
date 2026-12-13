@@ -254,7 +254,7 @@ export function registerHealthTools(
     {
       title: 'Check Health',
       description:
-        'Diagnostics and system health report for allegro-lokalnie-mcp: version, Node runtime, memory, tool mode, masked proxy status, live-bidding policy flag, auth session state, WAF cooldown state, and optional 3s network probe.',
+        '[No login required] Diagnostics and system health report for allegro-lokalnie-mcp: version, Node runtime, memory, tool mode, masked proxy status, live-bidding policy flag, auth session state, WAF cooldown state, and optional 3s network probe.',
       inputSchema: checkHealthToolParameters,
       annotations: {
         readOnlyHint: true,

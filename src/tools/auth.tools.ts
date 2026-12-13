@@ -29,7 +29,7 @@ export function registerAuthTools(
     {
       title: 'Start Allegro Lokalnie Login',
       description:
-        'Returns Allegro Lokalnie OAuth login URLs and step-by-step instructions for importing an _ui_key cookie, Cookie header, DevTools cURL, or callback URL via login_complete.',
+        '[Auth setup — only for login-required tools] Returns Allegro Lokalnie OAuth login URLs and step-by-step instructions for importing an _ui_key cookie, Cookie header, DevTools cURL, or callback URL via login_complete.',
       inputSchema: {
         domain: z
           .string()
@@ -61,7 +61,7 @@ export function registerAuthTools(
     {
       title: 'Complete Allegro Lokalnie Login',
       description:
-        'Imports and live-verifies an Allegro Lokalnie session from a raw _ui_key cookie value, Cookie header, DevTools cURL command, or OAuth callback URL.',
+        '[Auth setup — only for login-required tools] Imports and live-verifies an Allegro Lokalnie session from a raw _ui_key cookie value, Cookie header, DevTools cURL command, or OAuth callback URL.',
       inputSchema: {
         credential: z
           .string()
@@ -102,7 +102,7 @@ export function registerAuthTools(
     {
       title: 'Get Auth Status',
       description:
-        'Checks whether an authenticated Allegro Lokalnie session is configured (via LOKALNIE_SESSION_COOKIE or ~/.allegro-lokalnie/auth.json), optionally verifying it remotely.',
+        '[No login required] Checks whether an authenticated Allegro Lokalnie session is configured (via LOKALNIE_SESSION_COOKIE or ~/.allegro-lokalnie/auth.json), optionally verifying it remotely.',
       inputSchema: {
         domain: z
           .string()
@@ -131,7 +131,7 @@ export function registerAuthTools(
     {
       title: 'Log Out',
       description:
-        'Clears stored Allegro Lokalnie session cookies and CSRF tokens from ~/.allegro-lokalnie/auth.json and the in-memory CookieJar.',
+        '[Auth setup — only for login-required tools] Clears stored Allegro Lokalnie session cookies and CSRF tokens from ~/.allegro-lokalnie/auth.json and the in-memory CookieJar.',
       inputSchema: {
         domain: z
           .string()
