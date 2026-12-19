@@ -5,24 +5,46 @@
 - **Node.js `>= 24.0.0`** (uses native ESM and modern TypeScript build output).
 - Zero browser runtime required (`got-scraping` + `cheerio`).
 
+## Official MCP Registry (One-Click Install)
+
+`allegro-lokalnie-mcp` is published in the Official MCP Registry as **`io.github.Eithoo/allegro-lokalnie-mcp`** (with both `npm` and `oci` / GHCR packages). In VS Code, GitHub Copilot, or any MCP Registry-enabled client, search for **`Allegro Lokalnie MCP`** and install directly.
+
 ## Quick Start via `npx` (Recommended)
 
-```bash
-npx -y allegro-lokalnie-mcp --check-health
-```
-
-## Build from Source
+Verify the CLI without cloning the repository:
 
 ```bash
-npm install
-npm run typecheck
-npm run build
-node dist/index.js --check-health
+npx -y allegro-lokalnie-mcp --check-health --probe-network
 ```
 
-## MCP Client Configuration (`Claude Desktop`, `Cursor`, etc.)
+### Claude Code CLI
 
-### Full Mode (`20` Tools)
+```bash
+# Default full mode (20 tools)
+claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp
+
+# Minimal zero-auth monitor mode (4 read-only tools)
+claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp --tool-mode basic
+```
+
+## MCP Client Configuration (`Claude Desktop`, `Cursor`, `Windsurf`, `VS Code`)
+
+### Full Mode (`20` Tools — Default)
+
+All `10` public tools work with zero configuration; add `LOKALNIE_SESSION_COOKIE` (or call `login_complete` interactively) only if you want account tools (`list_favorites`, `place_bid`, etc.):
+
+```json
+{
+  "mcpServers": {
+    "allegro-lokalnie": {
+      "command": "npx",
+      "args": ["-y", "allegro-lokalnie-mcp"]
+    }
+  }
+}
+```
+
+With optional headless session cookie and explicit live-bidding lock:
 
 ```json
 {
@@ -52,15 +74,27 @@ node dist/index.js --check-health
 }
 ```
 
-## Headless Linux & Docker Deployment
+## Headless Linux & Docker Deployment (`ghcr.io`)
+
+Pull the pre-built Alpine image directly from GitHub Container Registry (no local build required):
 
 ```bash
-docker build -t allegro-lokalnie-mcp .
 docker run -i --rm \
   -e LOKALNIE_TOOL_MODE=full \
   -e LOKALNIE_SESSION_COOKIE="_ui_key=SFMyNTY..." \
   -v allegro_lokalnie_auth:/home/node/.allegro-lokalnie \
-  allegro-lokalnie-mcp
+  ghcr.io/eithoo/allegro-lokalnie-mcp:latest
+```
+
+## Build from Source (Contributors)
+
+```bash
+git clone https://github.com/Eithoo/allegro-lokalnie-mcp.git
+cd allegro-lokalnie-mcp
+npm install
+npm run typecheck
+npm run build
+node dist/index.js --check-health
 ```
 
 ## Programmatic ES Module Composition

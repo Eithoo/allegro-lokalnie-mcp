@@ -1,10 +1,12 @@
 # allegro-lokalnie-mcp
 
+[![npm version](https://img.shields.io/npm/v/allegro-lokalnie-mcp.svg)](https://www.npmjs.com/package/allegro-lokalnie-mcp)
+[![MCP Registry](https://img.shields.io/badge/MCP%20Registry-io.github.Eithoo%2Fallegro--lokalnie--mcp-6f42c1.svg)](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.Eithoo/allegro-lokalnie-mcp)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![Node Version](https://img.shields.io/badge/node-%3E%3D24.0.0-brightgreen.svg)](https://nodejs.org/)
 [![Model Context Protocol](https://img.shields.io/badge/MCP-1.23.0-purple.svg)](https://modelcontextprotocol.io/)
 [![Zero Browser](https://img.shields.io/badge/Chromium-Zero%20Overhead-success.svg)]()
-[![Docker Alpine](https://img.shields.io/badge/Docker-Alpine%20~55MB%20pull-blue.svg)](Dockerfile)
+[![Docker Alpine](https://img.shields.io/badge/GHCR-Alpine%20~55MB%20pull-blue.svg)](https://github.com/Eithoo/allegro-lokalnie-mcp/pkgs/container/allegro-lokalnie-mcp)
 
 > **Ultra-lightweight, zero-browser Model Context Protocol (MCP) server and TypeScript library for Allegro Lokalnie (`allegrolokalnie.pl`).**  
 > Built with HTTP/2 Chrome TLS fingerprint impersonation (`got-scraping`), strict `cheerio` DOM/JSON-island parsing, zero-auth public search & auction discovery, watchlist management, and 6-layer guarded bidding.  
@@ -150,26 +152,50 @@ Measured directly against live `allegrolokalnie.pl` (`dist/index.js`, `Node v24.
 
 ## 🚀 Quick Start & Multi-Platform Composition
 
-### Quick Start (`npx` / MCP Client)
+No cloning or local build required — install directly from **npm**, the **Official MCP Registry**, or **GHCR**.
+
+### 1. Official MCP Registry / IDE Store
+
+Search for **`io.github.Eithoo/allegro-lokalnie-mcp`** (or **`Allegro Lokalnie MCP`**) in any client backed by the [Official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.Eithoo/allegro-lokalnie-mcp) / GitHub MCP Registry (VS Code, GitHub Copilot, and compatible MCP galleries) for one-click install over `npx` or Docker (`ghcr.io`).
+
+### 2. Claude Code / MCP Clients (`npx` — Recommended)
+
+Add in one command with **Claude Code**:
 
 ```bash
-npx -y allegro-lokalnie-mcp --check-health --probe-network
+# Full profile (20 tools — 10 public zero-auth + 10 account/auth tools)
+claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp
+
+# Or minimal zero-auth monitor profile (4 read-only tools, ~1,520 tokens)
+claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp --tool-mode basic
 ```
 
-Run in zero-auth 4-tool monitor mode or full 20-tool mode in your MCP client config:
+Or drop into **Claude Desktop, Cursor, Windsurf, Antigravity, or VS Code** (`mcp.json` / `claude_desktop_config.json`):
 
 ```json
 {
   "mcpServers": {
     "allegro-lokalnie": {
       "command": "npx",
-      "args": ["-y", "allegro-lokalnie-mcp", "--tool-mode", "basic"]
+      "args": ["-y", "allegro-lokalnie-mcp"]
     }
   }
 }
 ```
 
-### Programmatic Multi-MCP Composition
+*(Append `"--tool-mode", "basic"` to `args` for the 4-tool zero-auth monitor profile. Verify anytime with `npx -y allegro-lokalnie-mcp --check-health --probe-network`.)*
+
+### 3. Pre-Built Docker Image (`ghcr.io`)
+
+```bash
+docker run -i --rm ghcr.io/eithoo/allegro-lokalnie-mcp:latest
+```
+
+### 4. Programmatic Multi-MCP Composition (`npm`)
+
+```bash
+npm install allegro-lokalnie-mcp
+```
 
 ```typescript
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
