@@ -9,7 +9,7 @@
 
 `allegro-lokalnie-mcp` is published in the Official MCP Registry as **`io.github.Eithoo/allegro-lokalnie-mcp`** (with both `npm` and `oci` / GHCR packages). In VS Code, GitHub Copilot, or any MCP Registry-enabled client, search for **`Allegro Lokalnie MCP`** and install directly.
 
-## Quick Start via `npx` (Recommended)
+## Quick Start via `npx`
 
 Verify the CLI without cloning the repository:
 
@@ -17,19 +17,11 @@ Verify the CLI without cloning the repository:
 npx -y allegro-lokalnie-mcp --check-health --probe-network
 ```
 
-### Claude Code CLI
+## MCP Client Configuration (`Antigravity`, `Cursor`, `Windsurf`, `VS Code`, `Claude Desktop`, `Claude Code`)
 
-```bash
-# Default full mode (20 tools)
-claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp
-
-# Minimal zero-auth monitor mode (4 read-only tools)
-claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp --tool-mode basic
-```
-
-## MCP Client Configuration (`Antigravity`, `Claude Desktop`, `Cursor`, `Windsurf`, `VS Code`)
-
-Add to your MCP client config (`~/.gemini/antigravity/mcp_config.json` for Antigravity, `claude_desktop_config.json`, or `mcp.json`):
+- **Antigravity:** Open **Additional Options (`...`) → MCP Servers** or edit `~/.gemini/config/mcp_config.json`.
+- **Cursor / Windsurf / VS Code / Claude Desktop:** Edit `mcp.json` or `claude_desktop_config.json`.
+- **Claude Code CLI:** `claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp` (append `--tool-mode basic` for `basic` mode).
 
 ### Full Mode (`20` Tools — Default)
 

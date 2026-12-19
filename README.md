@@ -157,19 +157,10 @@ Measured directly against live `allegrolokalnie.pl` (`dist/index.js`, `Node v24.
 No cloning or local build required — search for **`io.github.Eithoo/allegro-lokalnie-mcp`** (or **`Allegro Lokalnie MCP`**) in any client backed by the [Official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.Eithoo/allegro-lokalnie-mcp) / GitHub MCP Registry (VS Code, GitHub Copilot, and compatible MCP stores) for one-click install over `npm` or Docker (`ghcr.io`).
 
 <details>
-<summary>Manual install via <code>npx</code> (Antigravity, Claude Code, Claude Desktop, Cursor, Windsurf, VS Code)</summary>
+<summary>Install via <code>npx</code> (Antigravity, Cursor, Windsurf, VS Code, Claude Desktop, Claude Code)</summary>
 
-**Claude Code CLI:**
-
-```bash
-# Full profile (20 tools — 10 public zero-auth + 10 account/auth tools)
-claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp
-
-# Or minimal zero-auth monitor profile (4 read-only tools, ~1,520 tokens)
-claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp --tool-mode basic
-```
-
-**MCP client config (`mcp_config.json` / `mcp.json` / `claude_desktop_config.json`):**
+1. **Antigravity:** Open **Additional Options (`...`) → MCP Servers** (or edit `~/.gemini/config/mcp_config.json`) and add the server entry below.
+2. **Cursor / Windsurf / VS Code / Claude Desktop:** Add the same entry to your client's `mcp.json` / `claude_desktop_config.json`.
 
 ```json
 {
@@ -182,7 +173,9 @@ claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp --tool-mode basic
 }
 ```
 
-*(Append `"--tool-mode", "basic"` to `args` for the 4-tool zero-auth monitor profile. Verify anytime with `npx -y allegro-lokalnie-mcp --check-health --probe-network`.)*
+- **Minimal zero-auth monitor (`4` tools, ~1,520 tokens):** append `"--tool-mode", "basic"` to `args`.
+- **CLI quick-add (Claude Code):** `claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp`
+- **Verify standalone:** `npx -y allegro-lokalnie-mcp --check-health --probe-network`
 
 </details>
 
@@ -195,7 +188,8 @@ docker run -i --rm ghcr.io/eithoo/allegro-lokalnie-mcp:latest
 
 </details>
 
-### Programmatic Multi-MCP Composition (`npm`)
+<details>
+<summary>Programmatic Multi-MCP Composition (<code>npm</code> library)</summary>
 
 ```bash
 npm install allegro-lokalnie-mcp
@@ -212,6 +206,8 @@ const lokalnie = createLokalnieMcpServer({
   toolMode: 'full',
 });
 ```
+
+</details>
 
 ---
 
