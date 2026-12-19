@@ -3,7 +3,7 @@
   "name": "io.github.Eithoo/allegro-lokalnie-mcp",
   "title": "Allegro Lokalnie MCP",
   "description": "Zero-browser MCP server for Allegro Lokalnie (search, listings, seller profiles, auctions).",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "websiteUrl": "https://github.com/Eithoo/allegro-lokalnie-mcp#readme",
   "repository": {
     "url": "https://github.com/Eithoo/allegro-lokalnie-mcp",
@@ -14,7 +14,52 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "allegro-lokalnie-mcp",
-      "version": "0.1.0",
+      "version": "0.1.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "LOKALNIE_TOOL_MODE",
+          "description": "Tool registration mode: 'full' (20 tools, default) or 'basic' (4 zero-auth tools).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "LOKALNIE_SESSION_COOKIE",
+          "description": "Optional pre-authenticated _ui_key Cookie or cURL snippet for headless daemons (account tools only).",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "LOKALNIE_PROXY_URL",
+          "description": "Optional HTTP(S) proxy URL (embedded credentials are redacted from logs and health checks).",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "LOKALNIE_ALLOW_LIVE_BIDDING",
+          "description": "Set to 'true' to permit live auction bids when place_bid is called with dry_run: false (default: false).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "LOKALNIE_MAX_BID_PLN",
+          "description": "Optional non-overridable global maximum bid ceiling in PLN.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "LOKALNIE_ALERT_WEBHOOK_URL",
+          "description": "Optional HTTPS (or loopback HTTP) webhook URL for session expiry and revocation alerts.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    },
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/eithoo/allegro-lokalnie-mcp:0.1.1",
       "transport": {
         "type": "stdio"
       },

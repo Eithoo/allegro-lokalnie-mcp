@@ -1,7 +1,7 @@
 {
   "name": "allegro-lokalnie-mcp",
   "mcpName": "io.github.Eithoo/allegro-lokalnie-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Ultra-lightweight, zero-browser Model Context Protocol (MCP) server and TypeScript library for Allegro Lokalnie using HTTP/2 TLS fingerprint impersonation and cheerio SSR parsing",
   "type": "module",
   "main": "./dist/index.js",

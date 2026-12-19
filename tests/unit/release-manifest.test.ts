@@ -76,6 +76,11 @@ describe('Release & MCP Registry Manifest Parity', () => {
     expect(npmPackage?.identifier).toBe(pkg.name);
     expect(npmPackage?.version).toBe(pkg.version);
     expect(npmPackage?.transport).toEqual({ type: 'stdio' });
+
+    const ociPackage = serverJson.packages?.find((p) => p.registryType === 'oci');
+    expect(ociPackage).toBeDefined();
+    expect(ociPackage?.identifier).toBe(`ghcr.io/eithoo/${pkg.name}:${pkg.version}`);
+    expect(ociPackage?.transport).toEqual({ type: 'stdio' });
   });
 
   it('includes the matching io.modelcontextprotocol.server.name OCI label in Dockerfile', () => {
