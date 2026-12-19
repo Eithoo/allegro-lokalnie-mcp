@@ -152,15 +152,14 @@ Measured directly against live `allegrolokalnie.pl` (`dist/index.js`, `Node v24.
 
 ## 🚀 Quick Start & Multi-Platform Composition
 
-No cloning or local build required — install directly from **npm**, the **Official MCP Registry**, or **GHCR**.
+### Official MCP Registry / IDE Store (Recommended)
 
-### 1. Official MCP Registry / IDE Store
+No cloning or local build required — search for **`io.github.Eithoo/allegro-lokalnie-mcp`** (or **`Allegro Lokalnie MCP`**) in any client backed by the [Official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.Eithoo/allegro-lokalnie-mcp) / GitHub MCP Registry (VS Code, GitHub Copilot, and compatible MCP stores) for one-click install over `npm` or Docker (`ghcr.io`).
 
-Search for **`io.github.Eithoo/allegro-lokalnie-mcp`** (or **`Allegro Lokalnie MCP`**) in any client backed by the [Official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.Eithoo/allegro-lokalnie-mcp) / GitHub MCP Registry (VS Code, GitHub Copilot, and compatible MCP galleries) for one-click install over `npx` or Docker (`ghcr.io`).
+<details>
+<summary>Manual install via <code>npx</code> (Claude Code, Claude Desktop, Cursor, Windsurf, VS Code)</summary>
 
-### 2. Claude Code / MCP Clients (`npx` — Recommended)
-
-Add in one command with **Claude Code**:
+**Claude Code CLI:**
 
 ```bash
 # Full profile (20 tools — 10 public zero-auth + 10 account/auth tools)
@@ -170,7 +169,7 @@ claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp
 claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp --tool-mode basic
 ```
 
-Or drop into **Claude Desktop, Cursor, Windsurf, Antigravity, or VS Code** (`mcp.json` / `claude_desktop_config.json`):
+**MCP client config (`mcp.json` / `claude_desktop_config.json`):**
 
 ```json
 {
@@ -185,13 +184,18 @@ Or drop into **Claude Desktop, Cursor, Windsurf, Antigravity, or VS Code** (`mcp
 
 *(Append `"--tool-mode", "basic"` to `args` for the 4-tool zero-auth monitor profile. Verify anytime with `npx -y allegro-lokalnie-mcp --check-health --probe-network`.)*
 
-### 3. Pre-Built Docker Image (`ghcr.io`)
+</details>
+
+<details>
+<summary>Pre-built Docker image (<code>ghcr.io</code>)</summary>
 
 ```bash
 docker run -i --rm ghcr.io/eithoo/allegro-lokalnie-mcp:latest
 ```
 
-### 4. Programmatic Multi-MCP Composition (`npm`)
+</details>
+
+### Programmatic Multi-MCP Composition (`npm`)
 
 ```bash
 npm install allegro-lokalnie-mcp
