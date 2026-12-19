@@ -18,6 +18,9 @@ RUN npm ci --ignore-scripts \
 # Stage 2: runner
 FROM node:24-alpine AS runner
 
+LABEL org.opencontainers.image.source="https://github.com/Eithoo/allegro-lokalnie-mcp" \
+      io.modelcontextprotocol.server.name="io.github.Eithoo/allegro-lokalnie-mcp"
+
 WORKDIR /app
 
 # Configure production environment variables

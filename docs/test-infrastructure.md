@@ -2,7 +2,7 @@
 
 `allegro-lokalnie-mcp` uses **Vitest** (`vitest.config.ts`) across a 4-tier offline-safe verification architecture backed by `18` PII-sanitized real HTML & JSON fixtures in `tests/fixtures/`.
 
-## Test Suites (`14` Suites / `109` Tests)
+## Test Suites (`15` Suites / `112` Tests)
 
 ### Tier 1 — Unit & Fixture Contract Tests
 - `tests/unit/m1-foundation.test.ts`: Domain config, 2-segment category resolution, currency conversions, word-boundary keyword folding, Polish price/bidder/grosze/auction timing math.
@@ -19,6 +19,7 @@
 - `tests/unit/session-resilience.test.ts`: Passive `Set-Cookie` (`_ui_key`, `_cmuid`, `wdctx`) persistence, `auth.json` `mtime` hot-reload, single-flight `withAuthRetry` recovery & cooldown gating, `ExecFileSessionRefreshProvider` (`shell: false`), `SessionAlertNotifier` SSRF/rate-limiting, pure-HTTP keep-alive clamping (`>= 900000` ms), and non-secret `autoRefresh` telemetry.
 - `tests/unit/security-hardening.test.ts`: SSRF/DNS IPv4/IPv6 private IP blocking, regex secret redaction across logs/errors, file permissions, and bidding ceiling policies.
 - `tests/unit/code-quality.test.ts`: TypeScript AST zero-`var` enforcement across `src/**/*.ts` and `dist/index.js`, acyclic leaf dependency checks, and cross-file engine/version parity.
+- `tests/unit/release-manifest.test.ts`: Official MCP Registry `server.json` schema (`2025-12-11`), description length, `package.json` `mcpName`/version/`bin` parity, and `Dockerfile` OCI label checks.
 
 ### Tier 3 — Library & Multi-MCP Composability
 - `tests/unit/composability.test.ts`: Multi-platform `McpServer` hosting with `toolPrefix`, Proxy atomic rollback on collision, and `isConnected()` guards.

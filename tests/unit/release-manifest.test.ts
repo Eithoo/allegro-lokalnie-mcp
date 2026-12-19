@@ -1,0 +1,89 @@
+/**
+ * @fileoverview Validates release & Official MCP Registry manifest parity across
+ * `package.json`, `server.json`, and `Dockerfile`.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+
+interface ServerJsonManifest {
+  $schema: string;
+  name: string;
+  title?: string;
+  description: string;
+  version: string;
+  websiteUrl?: string;
+  repository?: {
+    url: string;
+    source: string;
+  };
+  packages?: Array<{
+    registryType: string;
+    registryBaseUrl?: string;
+    identifier: string;
+    version?: string;
+    transport: {
+      type: string;
+    };
+    environmentVariables?: Array<{
+      name: string;
+      description?: string;
+      isRequired?: boolean;
+      isSecret?: boolean;
+    }>;
+  }>;
+}
+
+describe('Release & MCP Registry Manifest Parity', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
+    name: string;
+    version: string;
+    mcpName?: string;
+    bin?: Record<string, string>;
+    publishConfig?: { access?: string };
+  };
+  const serverJson = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, 'server.json'), 'utf8')
+  ) as ServerJsonManifest;
+  const dockerfile = fs.readFileSync(path.join(REPO_ROOT, 'Dockerfile'), 'utf8');
+
+  it('uses the released 2025-12-11 Official MCP Registry schema and valid description bounds', () => {
+    expect(serverJson.$schema).toBe(
+      'https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json'
+    );
+    expect(serverJson.description.length).toBeGreaterThan(0);
+    expect(serverJson.description.length).toBeLessThanOrEqual(100);
+    expect(serverJson.repository).toEqual({
+      url: 'https://github.com/Eithoo/allegro-lokalnie-mcp',
+      source: 'github',
+    });
+  });
+
+  it('matches mcpName, package name, bin path, and version between package.json and server.json', () => {
+    expect(pkg.mcpName).toBe('io.github.Eithoo/allegro-lokalnie-mcp');
+    expect(pkg.publishConfig?.access).toBe('public');
+    expect(pkg.bin?.['allegro-lokalnie-mcp']).toBe('dist/index.js');
+    expect(serverJson.name).toBe(pkg.mcpName);
+    expect(serverJson.version).toBe(pkg.version);
+
+    const npmPackage = serverJson.packages?.find((p) => p.registryType === 'npm');
+    expect(npmPackage).toBeDefined();
+    expect(npmPackage?.registryBaseUrl).toBe('https://registry.npmjs.org');
+    expect(npmPackage?.identifier).toBe(pkg.name);
+    expect(npmPackage?.version).toBe(pkg.version);
+    expect(npmPackage?.transport).toEqual({ type: 'stdio' });
+  });
+
+  it('includes the matching io.modelcontextprotocol.server.name OCI label in Dockerfile', () => {
+    expect(dockerfile).toContain(
+      `io.modelcontextprotocol.server.name="${pkg.mcpName}"`
+    );
+    expect(dockerfile).toContain(
+      'org.opencontainers.image.source="https://github.com/Eithoo/allegro-lokalnie-mcp"'
+    );
+  });
+});

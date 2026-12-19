@@ -5,6 +5,12 @@
 - **Node.js `>= 24.0.0`** (uses native ESM and modern TypeScript build output).
 - Zero browser runtime required (`got-scraping` + `cheerio`).
 
+## Quick Start via `npx` (Recommended)
+
+```bash
+npx -y allegro-lokalnie-mcp --check-health
+```
+
 ## Build from Source
 
 ```bash
@@ -22,8 +28,8 @@ node dist/index.js --check-health
 {
   "mcpServers": {
     "allegro-lokalnie": {
-      "command": "node",
-      "args": ["/path/to/allegro-lokalnie-mcp/dist/index.js", "--tool-mode", "full"],
+      "command": "npx",
+      "args": ["-y", "allegro-lokalnie-mcp", "--tool-mode", "full"],
       "env": {
         "LOKALNIE_SESSION_COOKIE": "_ui_key=SFMyNTY...",
         "LOKALNIE_ALLOW_LIVE_BIDDING": "false"
@@ -39,8 +45,8 @@ node dist/index.js --check-health
 {
   "mcpServers": {
     "allegro-lokalnie-monitor": {
-      "command": "node",
-      "args": ["/path/to/allegro-lokalnie-mcp/dist/index.js", "--tool-mode", "basic"]
+      "command": "npx",
+      "args": ["-y", "allegro-lokalnie-mcp", "--tool-mode", "basic"]
     }
   }
 }
