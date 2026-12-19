@@ -157,7 +157,7 @@ Measured directly against live `allegrolokalnie.pl` (`dist/index.js`, `Node v24.
 No cloning or local build required — search for **`io.github.Eithoo/allegro-lokalnie-mcp`** (or **`Allegro Lokalnie MCP`**) in any client backed by the [Official MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.Eithoo/allegro-lokalnie-mcp) / GitHub MCP Registry (VS Code, GitHub Copilot, and compatible MCP stores) for one-click install over `npm` or Docker (`ghcr.io`).
 
 <details>
-<summary>Manual install via <code>npx</code> (Claude Code, Claude Desktop, Cursor, Windsurf, VS Code)</summary>
+<summary>Manual install via <code>npx</code> (Antigravity, Claude Code, Claude Desktop, Cursor, Windsurf, VS Code)</summary>
 
 **Claude Code CLI:**
 
@@ -169,7 +169,7 @@ claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp
 claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp --tool-mode basic
 ```
 
-**MCP client config (`mcp.json` / `claude_desktop_config.json`):**
+**MCP client config (`mcp_config.json` / `mcp.json` / `claude_desktop_config.json`):**
 
 ```json
 {

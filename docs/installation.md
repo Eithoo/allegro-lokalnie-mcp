@@ -27,7 +27,9 @@ claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp
 claude mcp add allegro-lokalnie -- npx -y allegro-lokalnie-mcp --tool-mode basic
 ```
 
-## MCP Client Configuration (`Claude Desktop`, `Cursor`, `Windsurf`, `VS Code`)
+## MCP Client Configuration (`Antigravity`, `Claude Desktop`, `Cursor`, `Windsurf`, `VS Code`)
+
+Add to your MCP client config (`~/.gemini/antigravity/mcp_config.json` for Antigravity, `claude_desktop_config.json`, or `mcp.json`):
 
 ### Full Mode (`20` Tools — Default)
 
