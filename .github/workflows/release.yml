@@ -1,0 +1,400 @@
+name: Release & Distribution
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'NPM distribution dist-tag (e.g. latest, beta, next)'
+        required: true
+        default: 'latest'
+      dry_run:
+        description: 'Dry run (validate build, package, and server.json without publishing)'
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  MCP_PUBLISHER_VERSION: v1.8.37
+
+jobs:
+  verify:
+    name: Verify Quality Gate (Test, Build & Manifest)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 24.x
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.x
+          cache: 'npm'
+
+      - name: Verify Package & MCP Manifest Version Parity
+        env:
+          GITHUB_REF_FULL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+          const srv = JSON.parse(readFileSync('server.json', 'utf8'));
+
+          if (!pkg.mcpName || pkg.mcpName !== srv.name) {
+            throw new Error(`package.json mcpName ("${pkg.mcpName}") must match server.json name ("${srv.name}")`);
+          }
+          if (pkg.version !== srv.version) {
+            throw new Error(`package.json version ("${pkg.version}") must match server.json version ("${srv.version}")`);
+          }
+
+          const npmPkg = (srv.packages ?? []).find((p) => p.registryType === 'npm');
+          if (!npmPkg || npmPkg.identifier !== pkg.name || npmPkg.version !== pkg.version) {
+            throw new Error(`server.json npm package entry must match ${pkg.name}@${pkg.version}`);
+          }
+
+          for (const ociPkg of (srv.packages ?? []).filter((p) => p.registryType === 'oci')) {
+            if (!ociPkg.identifier || !ociPkg.identifier.endsWith(`:${pkg.version}`)) {
+              throw new Error(
+                `server.json oci package entry "${ociPkg.identifier}" must end with ":${pkg.version}"`
+              );
+            }
+          }
+
+          const refFull = process.env.GITHUB_REF_FULL ?? '';
+          const refName = process.env.REF_NAME ?? '';
+          if (refFull.startsWith('refs/tags/v')) {
+            const tagVersion = refName.slice(1);
+            if (tagVersion !== pkg.version) {
+              throw new Error(`Git tag "${refName}" does not match package.json version "${pkg.version}"`);
+            }
+          }
+
+          console.log(`Manifest parity OK: ${srv.name} (${pkg.name}@${pkg.version})`);
+          JS
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Validate server.json with Verified mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+          ./mcp-publisher validate
+          rm -f mcp-publisher
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Run Vitest unit & integration test suite
+        run: npm test
+
+      - name: Pack NPM Tarball Dry-Run
+        run: npm pack --dry-run
+
+      - name: Archive build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-artifacts
+          path: dist/
+          retention-days: 7
+
+  publish-npm:
+    name: Publish to NPM Registry
+    runs-on: ubuntu-latest
+    needs: verify
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 24.x
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.x
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: dist-artifacts
+          path: dist
+
+      - name: Restore CLI executable bit
+        run: chmod +x dist/index.js
+
+      - name: Publish to NPM (Real Run)
+        if: ${{ !inputs.dry_run }}
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+
+          DIST_TAG="latest"
+          if [ -n "$INPUT_TAG" ]; then
+            DIST_TAG="$INPUT_TAG"
+          elif [[ "$GITHUB_REF_FULL" == refs/tags/v* && "$REF_NAME" == *-* ]]; then
+            PRERELEASE_PART="${REF_NAME#*-}"
+            DIST_TAG="${PRERELEASE_PART%%.*}"
+            if [ -z "$DIST_TAG" ]; then
+              DIST_TAG="next"
+            fi
+          fi
+
+          if ! [[ "$DIST_TAG" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "::error::Invalid npm dist-tag: $DIST_TAG"
+            exit 1
+          fi
+
+          EXTRA_ARGS=()
+          if [ "$IS_PRIVATE" != "true" ]; then
+            echo "Public repository detected: publishing with verifiable npm provenance attestation (--provenance)"
+            EXTRA_ARGS+=(--provenance)
+          else
+            echo "Private repository detected: publishing without --provenance (npm registry requires public source repo for provenance attestations)"
+          fi
+
+          TMP_NPMRC=""
+          cleanup() {
+            if [ -n "$TMP_NPMRC" ] && [ -f "$TMP_NPMRC" ]; then
+              rm -f "$TMP_NPMRC"
+            fi
+          }
+          trap cleanup EXIT
+
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "Publishing with NPM_TOKEN secret"
+            TMP_NPMRC="$(mktemp)"
+            chmod 600 "$TMP_NPMRC"
+            printf '//registry.npmjs.org/:_authToken=%s\nregistry=https://registry.npmjs.org/\n' "$NPM_TOKEN" > "$TMP_NPMRC"
+            EXTRA_ARGS+=(--userconfig "$TMP_NPMRC")
+          else
+            echo "NPM_TOKEN not set: attempting tokenless npm Trusted Publishing (OIDC)"
+          fi
+
+          npm publish "${EXTRA_ARGS[@]}" --access public --tag "$DIST_TAG" --ignore-scripts
+
+      - name: Dry Run Notice
+        if: ${{ inputs.dry_run }}
+        run: |
+          echo "Dry run enabled: Tarball and server.json validated without publishing."
+
+  publish-docker:
+    name: Build & Push Docker Image to GHCR
+    runs-on: ubuntu-latest
+    needs: verify
+    if: ${{ !inputs.dry_run }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Compute Lowercase Image Name
+        id: image_slug
+        run: |
+          # Docker tags strictly require lowercase repository paths
+          IMAGE_NAME=$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          echo "image_name=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.image_slug.outputs.image_name }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.tag == 'latest') }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  publish-mcp-registry:
+    name: Publish to Official MCP Registry
+    runs-on: ubuntu-latest
+    needs: [verify, publish-npm]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 24.x
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.x
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and Verify mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Wait for npm Package Propagation
+        timeout-minutes: 10
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          import { setTimeout as sleep } from 'node:timers/promises';
+
+          const { packages = [] } = JSON.parse(readFileSync('server.json', 'utf8'));
+          const npm = 'https://registry.npmjs.org';
+          for (const { registryType, identifier, version, registryBaseUrl } of packages) {
+            if (registryType !== 'npm') continue;
+            if (registryBaseUrl && registryBaseUrl !== npm) {
+              throw new Error(`Expected public npm registry, got ${registryBaseUrl}`);
+            }
+            if (!identifier || !version) {
+              throw new Error('Missing npm package identifier or version in server.json');
+            }
+            const url = `${npm}/${encodeURIComponent(identifier)}/${encodeURIComponent(version)}`;
+            console.log(`Waiting for npm propagation: ${url}`);
+            while (true) {
+              const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(10000) });
+              if (res.status === 404) {
+                await res.body?.cancel();
+                await sleep(15000);
+                continue;
+              }
+              if (!res.ok) {
+                throw new Error(`npm registry returned HTTP ${res.status} for ${url}`);
+              }
+              const meta = await res.json();
+              if (meta.name !== identifier || meta.version !== version) {
+                throw new Error(`Unexpected npm metadata: ${meta.name}@${meta.version}`);
+              }
+              console.log(`Confirmed on npm: ${meta.name}@${meta.version} (mcpName=${meta.mcpName})`);
+              break;
+            }
+          }
+          JS
+
+      - name: Validate server.json
+        run: ./mcp-publisher validate
+
+      - name: Authenticate via GitHub OIDC
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish to Official MCP Registry
+        run: ./mcp-publisher publish
+
+  github-release:
+    name: Create GitHub Release & Upload Tarball
+    runs-on: ubuntu-latest
+    needs: [verify, publish-npm, publish-docker, publish-mcp-registry]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run }}
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js 24.x
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.x
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: dist-artifacts
+          path: dist
+
+      - name: Restore CLI executable bit
+        run: chmod +x dist/index.js
+
+      - name: Generate release tarball
+        id: pack
+        run: |
+          TARBALL=$(npm pack --ignore-scripts | tail -n 1)
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Tarball to GitHub Release Assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+        run: |
+          echo "Attaching release tarball $TARBALL to tag $TAG_NAME"
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$TARBALL" --clobber
+          else
+            gh release create "$TAG_NAME" "$TARBALL" --generate-notes --title "$TAG_NAME"
+          fi

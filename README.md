@@ -150,12 +150,10 @@ Measured directly against live `allegrolokalnie.pl` (`dist/index.js`, `Node v24.
 
 ## 🚀 Quick Start & Multi-Platform Composition
 
-### Local CLI / MCP Client
+### Quick Start (`npx` / MCP Client)
 
 ```bash
-npm install
-npm run build
-node dist/index.js --check-health --probe-network
+npx -y allegro-lokalnie-mcp --check-health --probe-network
 ```
 
 Run in zero-auth 4-tool monitor mode or full 20-tool mode in your MCP client config:
@@ -164,8 +162,8 @@ Run in zero-auth 4-tool monitor mode or full 20-tool mode in your MCP client con
 {
   "mcpServers": {
     "allegro-lokalnie": {
-      "command": "node",
-      "args": ["/path/to/allegro-lokalnie-mcp/dist/index.js", "--tool-mode", "basic"]
+      "command": "npx",
+      "args": ["-y", "allegro-lokalnie-mcp", "--tool-mode", "basic"]
     }
   }
 }
@@ -201,7 +199,7 @@ See [docs/installation.md](docs/installation.md) for defaults, webhook/refresh s
 
 - **Installation, Docker & Daemon Config:** [docs/installation.md](docs/installation.md)
 - **Security Policy & Bidding Guardrails:** [docs/SECURITY.md](docs/SECURITY.md)
-- **Test Infrastructure (`14` suites / `109` tests):** [docs/test-infrastructure.md](docs/test-infrastructure.md)
+- **Test Infrastructure (`15` suites / `112` tests):** [docs/test-infrastructure.md](docs/test-infrastructure.md)
 - **Contributing Guidelines:** [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)
 - **Companion OLX Marketplace MCP:** [`olx-mcp-light`](https://github.com/Eithoo/olx-mcp-light)
 
