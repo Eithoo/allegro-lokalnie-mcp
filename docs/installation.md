@@ -129,6 +129,9 @@ const lokalnie = createLokalnieMcpServer({
 | `LOKALNIE_PROXY_URL` | — | Optional HTTP(S) proxy URL (credentials redacted from logs/diagnostics) |
 | `LOKALNIE_ALLOW_LIVE_BIDDING` | `false` | Must equal `true` to allow live `PUT /api/offers/biddings/{id}` bids |
 | `LOKALNIE_MAX_BID_PLN` | — | Optional non-overridable global bid cap in PLN |
-| `LOKALNIE_HTTP_TIMEOUT_MS` | `20000` | Upstream HTTP request timeout in milliseconds (`1000`–`120000`) |
+| `LOKALNIE_HTTP_TIMEOUT_MS` | `15000` | Upstream HTTP request timeout in milliseconds |
+| `LOKALNIE_MIN_REQUEST_INTERVAL_MS` | `900` | Minimum per-host pacing delay between requests in ms (+ `0`–`300` ms jitter; `0` disables pacing and auto-disables default RPM unless explicitly set) |
+| `LOKALNIE_MAX_REQUESTS_PER_MINUTE` | `20` | Rolling 60s per-host request cap (`0` disables; auto-disabled when `LOKALNIE_MIN_REQUEST_INTERVAL_MS=0` unless explicitly set) |
+| `LOKALNIE_WAF_COOLDOWN_MS` | `300000` | Maximum fallback WAF circuit-breaker cooldown cap in ms (adaptive ladder `30s -> 120s -> 300s`; upstream `Retry-After` clamped `5s`–`600s`) |
 | `LOKALNIE_EXCHANGE_RATES_JSON` | — | Optional JSON overrides for currency conversion rates per `1 PLN` |
 | `LOKALNIE_LOG_LEVEL` | `info` | `stderr`-only log verbosity (`debug`, `info`, `warn`, `error`) |

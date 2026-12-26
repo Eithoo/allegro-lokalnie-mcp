@@ -13,15 +13,31 @@ import { DEFAULT_DOMAIN, getDomainConfig, type LokalnieDomain } from '../config/
 import { redactSensitiveText } from '../utils/formatters.js';
 import { logger } from '../utils/logger.js';
 import { LokalnieCookieJar } from './cookie-jar.js';
-import { LokalnieApiError, LokalnieError, LokalnieWafError } from './errors.js';
+import {
+  LokalnieApiError,
+  LokalnieError,
+  LokalnieWafError,
+  type LokalnieWafErrorDetails,
+  type RetryAfterSource,
+  type WafChallengeMarker,
+} from './errors.js';
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const DEFAULT_WAF_COOLDOWN_MS = 5 * 60_000;
+export const DEFAULT_WAF_COOLDOWN_STEPS_MS = [30_000, 120_000, 300_000] as const;
 export const DEFAULT_MAX_SOCKETS = 2;
 export const DEFAULT_MAX_FREE_SOCKETS = 2;
-export const DEFAULT_MIN_REQUEST_INTERVAL_MS = 400;
+export const DEFAULT_MIN_REQUEST_INTERVAL_MS = 900;
+export const DEFAULT_MAX_REQUESTS_PER_MINUTE = 20;
 export const MAX_MANUAL_REDIRECTS = 3;
+
+const DEFAULT_PACING_JITTER_MS = 300;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const MIN_WAF_RETRY_AFTER_MS = 5_000;
+const MAX_WAF_RETRY_AFTER_MS = 600_000;
+const MAX_UPSTREAM_RETRY_AFTER_LENGTH = 128;
+const MAX_TIMER_MS = 2_147_483_647;
 
 export const TRANSIENT_STATUS_CODES: ReadonlySet<number> = new Set([408, 429, 500, 502, 503, 504]);
 
@@ -124,6 +140,7 @@ export interface LokalnieHttpClientConfig {
   maxRetries?: number;
   baseRetryDelayMs?: number;
   minRequestIntervalMs?: number;
+  maxRequestsPerMinute?: number;
   maxSockets?: number;
   maxFreeSockets?: number;
   keepAlive?: boolean;
@@ -132,6 +149,7 @@ export interface LokalnieHttpClientConfig {
   sessionRefreshProvider?: SessionRefreshProvider;
   cookieUpdateListener?: CookieUpdateListener;
   wafCooldownMs?: number;
+  wafCooldownStepsMs?: readonly number[];
   maxResponseBytes?: number;
   maxImageBytes?: number;
   cookieJar?: LokalnieCookieJar;
@@ -143,6 +161,69 @@ export interface WafStatus {
   readonly blocked: boolean;
   readonly blockedUntil?: string;
   readonly retryAfterMs?: number;
+  readonly strikeCount?: number;
+  readonly lastStatusCode?: number;
+  readonly lastMarker?: WafChallengeMarker;
+  readonly lastRetryAfterSource?: RetryAfterSource;
+  readonly lastUpstreamRetryAfter?: string;
+  readonly lastBlockedAt?: string;
+}
+
+export interface RateLimitStatus {
+  readonly domain: LokalnieDomain;
+  readonly minRequestIntervalMs: number;
+  readonly maxRequestsPerMinute: number;
+  readonly recentRequestsInWindow: number;
+  readonly queuedRequests: number;
+}
+
+/**
+ * Detects Allegro WAF / DataDome / captcha interstitial responses (`403` HTML/captcha,
+ * `429` captcha, or `HTTP 200` `allegrocaptcha` / DataDome interstitials) and identifies
+ * the matching diagnostic marker.
+ */
+export function detectWafChallenge(
+  statusCode: number,
+  body: string
+): { reason: string; marker: WafChallengeMarker } | undefined {
+  const lower = body.toLowerCase();
+
+  if (lower.includes('allegrocaptcha')) {
+    return {
+      reason: `WAF/CAPTCHA marker detected on HTTP ${statusCode}`,
+      marker: 'allegrocaptcha',
+    };
+  }
+  if (lower.includes('captcha-delivery')) {
+    return {
+      reason: `WAF/CAPTCHA marker detected on HTTP ${statusCode}`,
+      marker: 'captcha-delivery',
+    };
+  }
+  if (lower.includes('datadome')) {
+    return {
+      reason: `WAF/CAPTCHA marker detected on HTTP ${statusCode}`,
+      marker: 'datadome',
+    };
+  }
+  if (lower.includes('dd=') && lower.includes('geo.captcha')) {
+    return {
+      reason: `WAF/CAPTCHA marker detected on HTTP ${statusCode}`,
+      marker: 'geo-captcha',
+    };
+  }
+
+  if (
+    statusCode === 403 &&
+    /<!doctype html|<html|<head>|<title>access denied<\/title>|reference-number/i.test(body)
+  ) {
+    return {
+      reason: 'HTML challenge on HTTP 403',
+      marker: 'html_403_challenge',
+    };
+  }
+
+  return undefined;
 }
 
 /**
@@ -150,25 +231,7 @@ export interface WafStatus {
  * `429` captcha, or `HTTP 200` `allegrocaptcha` / DataDome interstitials).
  */
 export function isWafChallengeResponse(statusCode: number, body: string): string | undefined {
-  const lower = body.toLowerCase();
-  const hasCaptchaMarker =
-    lower.includes('allegrocaptcha') ||
-    lower.includes('captcha-delivery') ||
-    lower.includes('datadome') ||
-    (lower.includes('dd=') && lower.includes('geo.captcha'));
-
-  if (hasCaptchaMarker) {
-    return `WAF/CAPTCHA marker detected on HTTP ${statusCode}`;
-  }
-
-  if (
-    statusCode === 403 &&
-    /<!doctype html|<html|<head>|<title>access denied<\/title>|reference-number/i.test(body)
-  ) {
-    return 'HTML challenge on HTTP 403';
-  }
-
-  return undefined;
+  return detectWafChallenge(statusCode, body)?.reason;
 }
 
 export function isTransientNetworkError(error: unknown, seen = new Set<unknown>()): boolean {
@@ -960,29 +1023,82 @@ const defaultGotScrapingRequester: HttpRequester = async (
   };
 };
 
+interface HostPacingState {
+  queue: Promise<unknown>;
+  lastRequestCompletedAt: number;
+  nextAllowedAt: number;
+  requestTimestamps: number[];
+  queuedRequests: number;
+}
+
+interface WafDomainState {
+  blockedUntil?: number;
+  strikeCount: number;
+  lastStatusCode?: number;
+  lastMarker?: WafChallengeMarker;
+  lastRetryAfterSource?: RetryAfterSource;
+  lastUpstreamRetryAfter?: string;
+  lastBlockedAt?: number;
+}
+
+function parseNonNegativeIntEnv(envName: string): number | undefined {
+  const raw = process.env[envName]?.trim();
+  if (!raw) {
+    return undefined;
+  }
+  if (!/^\d+$/.test(raw)) {
+    logger.warn(`Ignoring invalid ${envName}; expected a non-negative integer`);
+    return undefined;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    logger.warn(`Ignoring invalid ${envName}; expected a non-negative integer`);
+    return undefined;
+  }
+  return Math.min(parsed, MAX_TIMER_MS);
+}
+
+function parsePositiveIntEnv(envName: string): number | undefined {
+  const raw = process.env[envName]?.trim();
+  if (!raw) {
+    return undefined;
+  }
+  if (!/^\d+$/.test(raw)) {
+    logger.warn(`Ignoring invalid ${envName}; expected a positive integer`);
+    return undefined;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    logger.warn(`Ignoring invalid ${envName}; expected a positive integer`);
+    return undefined;
+  }
+  return Math.min(parsed, MAX_TIMER_MS);
+}
+
 /**
  * Resilient HTTP/2 client for `allegrolokalnie.pl` with Chrome TLS impersonation,
- * CookieJar integration, pacing queue, SSRF protection, and WAF circuit-breaker cooldown.
+ * CookieJar integration, per-host pacing & rolling 60s window governor, SSRF protection,
+ * and adaptive WAF circuit-breaker cooldown.
  */
 export class LokalnieHttpClient {
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
   private readonly baseRetryDelayMs: number;
   private readonly minRequestIntervalMs: number;
+  private readonly maxRequestsPerMinute: number;
   private readonly proxyUrl?: string;
   private readonly proxyResolver?: ProxyResolver;
   private sessionRefreshProvider?: SessionRefreshProvider;
   private cookieUpdateListener?: CookieUpdateListener;
   private readonly wafCooldownMs: number;
+  private readonly wafCooldownStepsMs: readonly number[];
   private readonly maxResponseBytes: number;
   private readonly maxImageBytes: number;
   private readonly requester: HttpRequester;
   private readonly cookieJar: LokalnieCookieJar;
   private readonly sessionTokens = new Map<LokalnieDomain, Record<string, never>>();
-  private readonly wafBlockedUntil = new Map<LokalnieDomain, number>();
-
-  private pacingQueue: Promise<unknown> = Promise.resolve();
-  private lastRequestCompletedAt = 0;
+  private readonly wafState = new Map<LokalnieDomain, WafDomainState>();
+  private readonly hostPacing = new Map<string, HostPacingState>();
 
   public readonly maxSockets: number;
   public readonly maxFreeSockets: number;
@@ -994,17 +1110,50 @@ export class LokalnieHttpClient {
     const rawEnvTimeout = process.env.LOKALNIE_HTTP_TIMEOUT_MS?.trim();
     const envTimeout =
       rawEnvTimeout && /^\d+$/.test(rawEnvTimeout) ? Number.parseInt(rawEnvTimeout, 10) : undefined;
+    const envMinIntervalMs = parseNonNegativeIntEnv('LOKALNIE_MIN_REQUEST_INTERVAL_MS');
+    const envMaxRpm = parseNonNegativeIntEnv('LOKALNIE_MAX_REQUESTS_PER_MINUTE');
+    const envWafCooldownMs = parsePositiveIntEnv('LOKALNIE_WAF_COOLDOWN_MS');
 
     this.timeoutMs = config.timeoutMs ?? envTimeout ?? 15_000;
     this.maxRetries = config.maxRetries ?? 2;
     this.baseRetryDelayMs = config.baseRetryDelayMs ?? 300;
-    this.minRequestIntervalMs = config.minRequestIntervalMs ?? DEFAULT_MIN_REQUEST_INTERVAL_MS;
+    this.minRequestIntervalMs =
+      config.minRequestIntervalMs !== undefined && Number.isFinite(config.minRequestIntervalMs)
+        ? Math.min(Math.max(0, Math.floor(config.minRequestIntervalMs)), MAX_TIMER_MS)
+        : (envMinIntervalMs ?? DEFAULT_MIN_REQUEST_INTERVAL_MS);
+
+    if (
+      config.maxRequestsPerMinute !== undefined &&
+      Number.isFinite(config.maxRequestsPerMinute)
+    ) {
+      this.maxRequestsPerMinute = Math.max(0, Math.floor(config.maxRequestsPerMinute));
+    } else if (envMaxRpm !== undefined) {
+      this.maxRequestsPerMinute = envMaxRpm;
+    } else {
+      this.maxRequestsPerMinute =
+        this.minRequestIntervalMs <= 0 ? 0 : DEFAULT_MAX_REQUESTS_PER_MINUTE;
+    }
+
     const rawProxyUrl = (config.proxyUrl ?? process.env.LOKALNIE_PROXY_URL)?.trim();
     this.proxyUrl = rawProxyUrl ? rawProxyUrl : undefined;
     this.proxyResolver = config.proxyResolver;
     this.sessionRefreshProvider = config.sessionRefreshProvider;
     this.cookieUpdateListener = config.cookieUpdateListener;
-    this.wafCooldownMs = config.wafCooldownMs ?? DEFAULT_WAF_COOLDOWN_MS;
+    this.wafCooldownMs =
+      config.wafCooldownMs !== undefined &&
+      Number.isFinite(config.wafCooldownMs) &&
+      config.wafCooldownMs > 0
+        ? Math.min(Math.floor(config.wafCooldownMs), MAX_TIMER_MS)
+        : (envWafCooldownMs ?? DEFAULT_WAF_COOLDOWN_MS);
+
+    const normalizedSteps = config.wafCooldownStepsMs
+      ?.filter((step) => Number.isFinite(step) && step > 0)
+      .map((step) => Math.min(Math.floor(step), MAX_TIMER_MS));
+    this.wafCooldownStepsMs =
+      normalizedSteps && normalizedSteps.length > 0
+        ? normalizedSteps
+        : DEFAULT_WAF_COOLDOWN_STEPS_MS;
+
     this.maxResponseBytes = config.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
     this.maxImageBytes = config.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
     this.cookieJar = config.cookieJar ?? new LokalnieCookieJar();
@@ -1081,26 +1230,60 @@ export class LokalnieHttpClient {
   }
 
   public getWafStatus(domain: LokalnieDomain = DEFAULT_DOMAIN): WafStatus {
-    const blockedUntil = this.wafBlockedUntil.get(domain);
-    if (blockedUntil !== undefined && blockedUntil > Date.now()) {
-      return {
-        domain,
-        blocked: true,
-        blockedUntil: new Date(blockedUntil).toISOString(),
-        retryAfterMs: blockedUntil - Date.now(),
-      };
+    const state = this.wafState.get(domain);
+    if (!state) {
+      return { domain, blocked: false };
     }
-    if (blockedUntil !== undefined) {
-      this.wafBlockedUntil.delete(domain);
+
+    const now = Date.now();
+    const isBlocked = state.blockedUntil !== undefined && state.blockedUntil > now;
+    if (!isBlocked && state.blockedUntil !== undefined) {
+      state.blockedUntil = undefined;
     }
-    return { domain, blocked: false };
+
+    return {
+      domain,
+      blocked: isBlocked,
+      ...(isBlocked && state.blockedUntil !== undefined
+        ? {
+            blockedUntil: new Date(state.blockedUntil).toISOString(),
+            retryAfterMs: state.blockedUntil - now,
+          }
+        : {}),
+      ...(state.strikeCount > 0 ? { strikeCount: state.strikeCount } : {}),
+      ...(state.lastStatusCode !== undefined ? { lastStatusCode: state.lastStatusCode } : {}),
+      ...(state.lastMarker !== undefined ? { lastMarker: state.lastMarker } : {}),
+      ...(state.lastRetryAfterSource !== undefined
+        ? { lastRetryAfterSource: state.lastRetryAfterSource }
+        : {}),
+      ...(state.lastUpstreamRetryAfter !== undefined
+        ? { lastUpstreamRetryAfter: state.lastUpstreamRetryAfter }
+        : {}),
+      ...(state.lastBlockedAt !== undefined
+        ? { lastBlockedAt: new Date(state.lastBlockedAt).toISOString() }
+        : {}),
+    };
+  }
+
+  public getRateLimitStatus(domain: LokalnieDomain = DEFAULT_DOMAIN): RateLimitStatus {
+    const state = this.hostPacing.get(domain);
+    if (state) {
+      this.pruneRequestTimestamps(state, Date.now());
+    }
+    return {
+      domain,
+      minRequestIntervalMs: this.minRequestIntervalMs,
+      maxRequestsPerMinute: this.maxRequestsPerMinute,
+      recentRequestsInWindow: state ? state.requestTimestamps.length : 0,
+      queuedRequests: state ? state.queuedRequests : 0,
+    };
   }
 
   public clearWafCooldown(domain?: LokalnieDomain): void {
     if (domain) {
-      this.wafBlockedUntil.delete(domain);
+      this.wafState.delete(domain);
     } else {
-      this.wafBlockedUntil.clear();
+      this.wafState.clear();
     }
   }
 
@@ -1114,26 +1297,307 @@ export class LokalnieHttpClient {
     this.destroy();
   }
 
-  private async runWithPacing<T>(operation: () => Promise<T>): Promise<T> {
-    if (this.minRequestIntervalMs <= 0) {
-      return operation();
+  private resolvePacingHost(rawUrl: string, fallbackDomain: LokalnieDomain): string {
+    try {
+      const parsed = new URL(rawUrl);
+      const normalized = normalizeBareHostname(parsed.hostname);
+      if (normalized) {
+        return normalized;
+      }
+    } catch {
+      // Fall back to domain when URL cannot be parsed
+    }
+    return fallbackDomain;
+  }
+
+  private getHostPacingState(host: string): HostPacingState {
+    let state = this.hostPacing.get(host);
+    if (!state) {
+      state = {
+        queue: Promise.resolve(),
+        lastRequestCompletedAt: 0,
+        nextAllowedAt: 0,
+        requestTimestamps: [],
+        queuedRequests: 0,
+      };
+      this.hostPacing.set(host, state);
+    }
+    return state;
+  }
+
+  private pruneRequestTimestamps(state: HostPacingState, nowMs: number): void {
+    const cutoff = nowMs - RATE_LIMIT_WINDOW_MS;
+    while (state.requestTimestamps.length > 0 && state.requestTimestamps[0]! <= cutoff) {
+      state.requestTimestamps.shift();
+    }
+  }
+
+  private sanitizeRetryAfterRaw(
+    retryAfterHeader?: string | string[] | undefined
+  ): string | undefined {
+    const raw = Array.isArray(retryAfterHeader) ? retryAfterHeader[0] : retryAfterHeader;
+    if (typeof raw !== 'string') {
+      return undefined;
+    }
+    const sanitized = redactSensitiveText(raw, this.proxyUrl).replace(/[\r\n\t]+/g, ' ').trim();
+    if (!sanitized) {
+      return undefined;
+    }
+    return sanitized.length <= MAX_UPSTREAM_RETRY_AFTER_LENGTH
+      ? sanitized
+      : sanitized.slice(0, MAX_UPSTREAM_RETRY_AFTER_LENGTH);
+  }
+
+  private parseRetryAfterHeader(
+    retryAfterHeader: string | string[] | undefined,
+    nowMs: number,
+    minMs: number,
+    maxMs: number
+  ): { rawValue?: string; delayMs?: number } {
+    const raw = Array.isArray(retryAfterHeader) ? retryAfterHeader[0] : retryAfterHeader;
+    if (typeof raw !== 'string' || !raw.trim()) {
+      return {};
     }
 
-    const run = async (): Promise<T> => {
-      const elapsed = Date.now() - this.lastRequestCompletedAt;
-      if (this.lastRequestCompletedAt > 0 && elapsed < this.minRequestIntervalMs) {
-        const jitter = Math.floor(Math.random() * 120);
-        await this.sleep(this.minRequestIntervalMs - elapsed + jitter);
+    const trimmed = raw.trim();
+    const rawValue = this.sanitizeRetryAfterRaw(trimmed);
+
+    if (/^\d+$/.test(trimmed)) {
+      const seconds = Number.parseInt(trimmed, 10);
+      if (seconds > 0) {
+        const rawMs = seconds * 1000;
+        const clampedMs = Number.isFinite(rawMs)
+          ? Math.min(Math.max(rawMs, minMs), maxMs)
+          : maxMs;
+        return { rawValue, delayMs: clampedMs };
       }
+      return { rawValue };
+    }
+
+    const parsedDate = Date.parse(trimmed);
+    if (!Number.isNaN(parsedDate)) {
+      const deltaMs = parsedDate - nowMs;
+      if (deltaMs > 0) {
+        return { rawValue, delayMs: Math.min(Math.max(deltaMs, minMs), maxMs) };
+      }
+    }
+
+    return { rawValue };
+  }
+
+  private advanceHostPacingFloor(
+    host: string,
+    retryAfterHeader?: string | string[] | undefined
+  ): void {
+    const now = Date.now();
+    const parsed = this.parseRetryAfterHeader(retryAfterHeader, now, 0, MAX_WAF_RETRY_AFTER_MS);
+    if (parsed.delayMs !== undefined && parsed.delayMs > 0) {
+      const state = this.getHostPacingState(host);
+      state.nextAllowedAt = Math.max(state.nextAllowedAt, now + parsed.delayMs);
+    }
+  }
+
+  private assertWafNotBlocked(domain: LokalnieDomain, rawUrl: string): void {
+    const waf = this.getWafStatus(domain);
+    if (!waf.blocked) {
+      return;
+    }
+    const safeUrl = redactSensitiveText(rawUrl, this.proxyUrl);
+    const meta: LokalnieWafErrorDetails = {
+      source: 'circuit_breaker',
+      ...(waf.lastMarker !== undefined ? { marker: waf.lastMarker } : {}),
+      ...(waf.lastRetryAfterSource !== undefined
+        ? { retryAfterSource: waf.lastRetryAfterSource }
+        : {}),
+      ...(waf.lastUpstreamRetryAfter !== undefined
+        ? { upstreamRetryAfter: waf.lastUpstreamRetryAfter }
+        : {}),
+      ...(waf.strikeCount !== undefined ? { strikeCount: waf.strikeCount } : {}),
+    };
+    throw new LokalnieWafError(
+      safeUrl,
+      429,
+      'WAF circuit breaker cooldown active',
+      waf.retryAfterMs,
+      meta
+    );
+  }
+
+  private tripWafBreaker(params: {
+    domain: LokalnieDomain;
+    url: string;
+    statusCode: number;
+    reason: string;
+    marker: WafChallengeMarker;
+    retryAfterHeader?: string | string[] | undefined;
+    usedSessionCookies: boolean;
+  }): LokalnieWafError {
+    const now = Date.now();
+    const existing = this.wafState.get(params.domain);
+    const strikeCount = (existing?.strikeCount ?? 0) + 1;
+
+    const stepIndex = Math.min(strikeCount - 1, this.wafCooldownStepsMs.length - 1);
+    const rawStepMs = this.wafCooldownStepsMs[stepIndex] ?? this.wafCooldownMs;
+    const ladderMs = Math.min(rawStepMs, this.wafCooldownMs);
+
+    const parsedHeader = this.parseRetryAfterHeader(
+      params.retryAfterHeader,
+      now,
+      MIN_WAF_RETRY_AFTER_MS,
+      MAX_WAF_RETRY_AFTER_MS
+    );
+
+    let cooldownMs: number;
+    let retryAfterSource: RetryAfterSource;
+    if (parsedHeader.delayMs !== undefined) {
+      if (strikeCount === 1) {
+        cooldownMs = parsedHeader.delayMs;
+        retryAfterSource = 'header';
+      } else if (parsedHeader.delayMs >= ladderMs) {
+        cooldownMs = parsedHeader.delayMs;
+        retryAfterSource = 'header';
+      } else {
+        cooldownMs = ladderMs;
+        retryAfterSource = 'fallback';
+      }
+    } else {
+      cooldownMs = ladderMs;
+      retryAfterSource = 'fallback';
+    }
+
+    this.wafState.set(params.domain, {
+      blockedUntil: now + cooldownMs,
+      strikeCount,
+      lastStatusCode: params.statusCode,
+      lastMarker: params.marker,
+      lastRetryAfterSource: retryAfterSource,
+      ...(parsedHeader.rawValue !== undefined
+        ? { lastUpstreamRetryAfter: parsedHeader.rawValue }
+        : {}),
+      lastBlockedAt: now,
+    });
+
+    const meta: LokalnieWafErrorDetails = {
+      source: 'upstream',
+      marker: params.marker,
+      retryAfterSource,
+      ...(parsedHeader.rawValue !== undefined
+        ? { upstreamRetryAfter: parsedHeader.rawValue }
+        : {}),
+      usedSessionCookies: params.usedSessionCookies,
+      strikeCount,
+    };
+
+    return new LokalnieWafError(params.url, params.statusCode, params.reason, cooldownMs, meta);
+  }
+
+  private async runWithPacing<T>(
+    host: string,
+    domain: LokalnieDomain,
+    url: string,
+    bypassWafCheck: boolean,
+    operation: () => Promise<T>
+  ): Promise<T> {
+    const state = this.getHostPacingState(host);
+    const needsSerialization = this.minRequestIntervalMs > 0 || this.maxRequestsPerMinute > 0;
+
+    if (!needsSerialization) {
+      state.queuedRequests += 1;
       try {
+        while (true) {
+          if (!bypassWafCheck) {
+            this.assertWafNotBlocked(domain, url);
+          }
+          const floorWaitMs = state.nextAllowedAt - Date.now();
+          if (floorWaitMs <= 0) {
+            break;
+          }
+          await this.sleep(floorWaitMs);
+        }
+        if (!bypassWafCheck) {
+          this.assertWafNotBlocked(domain, url);
+        }
+        const execNow = Date.now();
+        this.pruneRequestTimestamps(state, execNow);
+        state.requestTimestamps.push(execNow);
         return await operation();
       } finally {
-        this.lastRequestCompletedAt = Date.now();
+        state.queuedRequests = Math.max(0, state.queuedRequests - 1);
+      }
+    }
+
+    state.queuedRequests += 1;
+
+    const run = async (): Promise<T> => {
+      try {
+        const jitterMs =
+          this.minRequestIntervalMs > 0
+            ? Math.floor(Math.random() * (DEFAULT_PACING_JITTER_MS + 1))
+            : 0;
+        const initialNow = Date.now();
+        const needsIntervalWait =
+          this.minRequestIntervalMs > 0 &&
+          state.lastRequestCompletedAt > 0 &&
+          initialNow - state.lastRequestCompletedAt < this.minRequestIntervalMs;
+        const minNextByIntervalAt = needsIntervalWait
+          ? state.lastRequestCompletedAt + this.minRequestIntervalMs + jitterMs
+          : 0;
+
+        while (true) {
+          if (!bypassWafCheck) {
+            this.assertWafNotBlocked(domain, url);
+          }
+
+          const now = Date.now();
+          let waitMs = 0;
+
+          if (minNextByIntervalAt > now) {
+            waitMs = Math.max(waitMs, minNextByIntervalAt - now);
+          }
+
+          if (state.nextAllowedAt > now) {
+            waitMs = Math.max(waitMs, state.nextAllowedAt - now);
+          }
+
+          if (this.maxRequestsPerMinute > 0) {
+            this.pruneRequestTimestamps(state, now);
+            if (state.requestTimestamps.length >= this.maxRequestsPerMinute) {
+              const oldest = state.requestTimestamps[0]!;
+              const windowWaitMs = oldest + RATE_LIMIT_WINDOW_MS - now;
+              if (windowWaitMs > 0) {
+                waitMs = Math.max(waitMs, windowWaitMs);
+              }
+            }
+          }
+
+          if (waitMs <= 0) {
+            break;
+          }
+
+          await this.sleep(waitMs);
+        }
+
+        // Re-check WAF inside the pacing queue immediately before invoking the upstream requester
+        if (!bypassWafCheck) {
+          this.assertWafNotBlocked(domain, url);
+        }
+
+        const execNow = Date.now();
+        this.pruneRequestTimestamps(state, execNow);
+        state.requestTimestamps.push(execNow);
+
+        try {
+          return await operation();
+        } finally {
+          state.lastRequestCompletedAt = Date.now();
+        }
+      } finally {
+        state.queuedRequests = Math.max(0, state.queuedRequests - 1);
       }
     };
 
-    const next = this.pacingQueue.then(run, run);
-    this.pacingQueue = next.then(
+    const next = state.queue.then(run, run);
+    state.queue = next.then(
       () => undefined,
       () => undefined
     );
@@ -1154,10 +1618,18 @@ export class LokalnieHttpClient {
   }
 
   /**
-   * Executes an HTTP request with serialized pacing, CookieJar attachment, WAF circuit breaker,
-   * SSRF/size limits, and idempotent `GET`-only transient retries.
+   * Executes an HTTP request with per-host serialized pacing, rolling 60s window governor,
+   * CookieJar attachment, adaptive WAF circuit breaker, SSRF/size limits, and idempotent
+   * `GET`-only transient retries.
    */
   public async requestText(options: HttpRequestOptions): Promise<RawHttpResponse> {
+    return this.executeTextRequest(options, false);
+  }
+
+  private async executeTextRequest(
+    options: HttpRequestOptions,
+    expectJson: boolean
+  ): Promise<RawHttpResponse> {
     const domain = options.domain ?? DEFAULT_DOMAIN;
     const domainConfig = getDomainConfig(domain);
     const method = options.method ?? 'GET';
@@ -1166,16 +1638,7 @@ export class LokalnieHttpClient {
     const maxRetries = normalizedMethod === 'GET' ? (options.maxRetries ?? this.maxRetries) : 0;
 
     if (!options.bypassWafCheck) {
-      const waf = this.getWafStatus(domain);
-      if (waf.blocked) {
-        const safeUrl = redactSensitiveText(options.url, this.proxyUrl);
-        throw new LokalnieWafError(
-          safeUrl,
-          429,
-          'WAF circuit breaker cooldown active',
-          waf.retryAfterMs
-        );
-      }
+      this.assertWafNotBlocked(domain, options.url);
     }
 
     const cleanSearchParams: Record<string, string | number | boolean> = {};
@@ -1245,16 +1708,10 @@ export class LokalnieHttpClient {
             domain,
             maxBytes,
             activeProxyUrl,
+            expectJson,
           },
           attempt
         );
-
-        // Check WAF challenge BEFORE ingesting Set-Cookie so captcha cookies never poison the jar
-        const wafReason = isWafChallengeResponse(response.statusCode, response.body);
-        if (wafReason) {
-          this.wafBlockedUntil.set(domain, Date.now() + this.wafCooldownMs);
-          throw new LokalnieWafError(safeUrl, response.statusCode, wafReason, this.wafCooldownMs);
-        }
 
         if (TRANSIENT_STATUS_CODES.has(response.statusCode) && attempt < maxRetries) {
           attempt++;
@@ -1278,13 +1735,25 @@ export class LokalnieHttpClient {
           });
         }
         this.inspectForErrors(response, safeUrl, options.allowRedirectResponse === true);
+
+        if (response.statusCode >= 200 && response.statusCode < 400) {
+          const finalHost = this.resolvePacingHost(response.url ?? options.url, domain);
+          if (finalHost === domain || finalHost.endsWith(`.${domain}`)) {
+            this.wafState.delete(domain);
+          }
+        }
+
         return response;
       } catch (error) {
         if (error instanceof OversizedTransientResponseError) {
+          const retryAfterHeader =
+            error.headers?.['retry-after'] ?? error.headers?.['Retry-After'];
+          if (error.statusCode === 429) {
+            const pacingHost = this.resolvePacingHost(options.url, domain);
+            this.advanceHostPacingFloor(pacingHost, retryAfterHeader);
+          }
           if (attempt < maxRetries) {
             attempt++;
-            const retryAfterHeader =
-              error.headers?.['retry-after'] ?? error.headers?.['Retry-After'];
             const delayMs = this.calculateBackoffDelay(attempt, retryAfterHeader);
             logger.warn(
               `Transient status ${error.statusCode} on ${safeUrl}, retrying (${attempt}/${maxRetries}) after ${delayMs}ms`
@@ -1354,7 +1823,9 @@ export class LokalnieHttpClient {
       validateRedirectUrl?: (url: string) => void;
       enforcePublicIp?: boolean;
       skipCookies?: boolean;
+      bypassWafCheck?: boolean;
       activeProxyUrl?: string;
+      expectJson?: boolean;
     },
     attempt: number
   ): Promise<RawHttpResponse> {
@@ -1404,10 +1875,63 @@ export class LokalnieHttpClient {
         };
       }
 
+      const pacingHost = this.resolvePacingHost(currentUrl, params.domain);
       const safeHopUrl = redactSensitiveText(currentUrl, params.activeProxyUrl);
       logger.debug(`HTTP ${params.method} ${safeHopUrl} (attempt ${attempt + 1}, hop ${hop})`);
 
-      const response = await this.runWithPacing(() => this.requester(requestConfig));
+      const usedSessionCookies = Object.entries(params.headers).some(
+        ([key, value]) => key.toLowerCase() === 'cookie' && value.trim().length > 0
+      );
+
+      const response = await this.runWithPacing(
+        pacingHost,
+        params.domain,
+        currentUrl,
+        params.bypassWafCheck === true,
+        async () => {
+          const raw = await this.requester(requestConfig);
+
+          // Check WAF challenge BEFORE ingesting Set-Cookie or releasing the per-host pacing queue
+          const wafChallenge = detectWafChallenge(raw.statusCode, raw.body);
+          if (wafChallenge) {
+            const retryAfterHeader = raw.headers['retry-after'] ?? raw.headers['Retry-After'];
+            throw this.tripWafBreaker({
+              domain: params.domain,
+              url: safeHopUrl,
+              statusCode: raw.statusCode,
+              reason: wafChallenge.reason,
+              marker: wafChallenge.marker,
+              retryAfterHeader,
+              usedSessionCookies,
+            });
+          }
+
+          if (
+            params.expectJson &&
+            raw.statusCode >= 200 &&
+            raw.statusCode < 300 &&
+            /^(<!doctype html|<html|<head>)/i.test(raw.body.trim())
+          ) {
+            const retryAfterHeader = raw.headers['retry-after'] ?? raw.headers['Retry-After'];
+            throw this.tripWafBreaker({
+              domain: params.domain,
+              url: safeHopUrl,
+              statusCode: raw.statusCode,
+              reason: 'Expected JSON response but received HTML challenge page',
+              marker: 'html_on_json_endpoint',
+              retryAfterHeader,
+              usedSessionCookies,
+            });
+          }
+
+          if (raw.statusCode === 429) {
+            const retryAfterHeader = raw.headers['retry-after'] ?? raw.headers['Retry-After'];
+            this.advanceHostPacingFloor(pacingHost, retryAfterHeader);
+          }
+
+          return raw;
+        }
+      );
 
       const isRedirect = response.statusCode >= 300 && response.statusCode < 400;
       if (
@@ -1416,11 +1940,6 @@ export class LokalnieHttpClient {
         params.allowRedirectResponse === true
       ) {
         return { ...response, url: response.url ?? currentUrl };
-      }
-
-      const wafReason = isWafChallengeResponse(response.statusCode, response.body);
-      if (wafReason) {
-        return response;
       }
 
       if (hop >= MAX_MANUAL_REDIRECTS) {
@@ -1477,7 +1996,7 @@ export class LokalnieHttpClient {
    * Executes an HTTP request and parses the response payload as JSON (`T`).
    */
   public async requestJson<T>(options: HttpRequestOptions): Promise<T> {
-    const response = await this.requestText(options);
+    const response = await this.executeTextRequest(options, true);
     const trimmed = response.body.trim();
     const safeUrl = redactSensitiveText(options.url, this.proxyUrl);
 
@@ -1492,17 +2011,6 @@ export class LokalnieHttpClient {
 
     if (!trimmed) {
       return {} as T;
-    }
-
-    if (/^(<!doctype html|<html|<head>)/i.test(trimmed)) {
-      const domain = options.domain ?? DEFAULT_DOMAIN;
-      this.wafBlockedUntil.set(domain, Date.now() + this.wafCooldownMs);
-      throw new LokalnieWafError(
-        safeUrl,
-        response.statusCode,
-        'Expected JSON response but received HTML challenge page',
-        this.wafCooldownMs
-      );
     }
 
     try {

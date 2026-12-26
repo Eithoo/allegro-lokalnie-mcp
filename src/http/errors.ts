@@ -19,6 +19,40 @@ export type LokalnieErrorCode =
   | 'UNKNOWN_ERROR';
 
 const MAX_ERROR_BODY_LENGTH = 1000;
+const MAX_UPSTREAM_RETRY_AFTER_LENGTH = 128;
+
+/**
+ * Specific WAF / anti-bot challenge marker detected on an upstream response.
+ */
+export type WafChallengeMarker =
+  | 'allegrocaptcha'
+  | 'captcha-delivery'
+  | 'datadome'
+  | 'geo-captcha'
+  | 'html_403_challenge'
+  | 'html_on_json_endpoint';
+
+/**
+ * Indicates whether a WAF error came from a live upstream challenge or a local circuit-breaker fast-fail.
+ */
+export type WafErrorSource = 'upstream' | 'circuit_breaker';
+
+/**
+ * Indicates whether a WAF cooldown duration came from an upstream `Retry-After` header or fallback ladder.
+ */
+export type RetryAfterSource = 'header' | 'fallback';
+
+/**
+ * Structured non-secret diagnostic metadata attached to {@link LokalnieWafError}.
+ */
+export interface LokalnieWafErrorDetails {
+  readonly source?: WafErrorSource;
+  readonly marker?: WafChallengeMarker;
+  readonly retryAfterSource?: RetryAfterSource;
+  readonly upstreamRetryAfter?: string;
+  readonly usedSessionCookies?: boolean;
+  readonly strikeCount?: number;
+}
 
 function redactErrorText(text: string): string {
   return text
@@ -28,6 +62,20 @@ function redactErrorText(text: string): string {
     .replace(/"(_ui_key|wdctx|_cmuid)"\s*:\s*"[^"]*"/gi, '"$1":"***"')
     .replace(/(x-csrf-token|csrf-token|_csrf_token)(["']?\s*[:=]\s*["']?)([^;\s"',}]+)/gi, '$1$2***')
     .replace(/SFMyNTY\.[A-Za-z0-9_+=/.-]+/g, 'SFMyNTY.***');
+}
+
+function sanitizeUpstreamRetryAfter(value: string | undefined): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const normalized = redactErrorText(value).replace(/[\r\n\t]+/g, ' ').trim();
+  if (!normalized) {
+    return undefined;
+  }
+  if (normalized.length <= MAX_UPSTREAM_RETRY_AFTER_LENGTH) {
+    return normalized;
+  }
+  return normalized.slice(0, MAX_UPSTREAM_RETRY_AFTER_LENGTH);
 }
 
 function truncateResponseBody(body: string | undefined): string | undefined {
@@ -122,17 +170,37 @@ export class LokalnieWafError extends LokalnieError {
   public readonly url: string;
   public readonly statusCode: number;
   public readonly retryAfterMs?: number;
+  public readonly source?: WafErrorSource;
+  public readonly marker?: WafChallengeMarker;
+  public readonly retryAfterSource?: RetryAfterSource;
+  public readonly upstreamRetryAfter?: string;
+  public readonly usedSessionCookies?: boolean;
+  public readonly strikeCount?: number;
 
-  constructor(url: string, statusCode: number, details?: string, retryAfterMs?: number) {
+  constructor(
+    url: string,
+    statusCode: number,
+    details?: string,
+    retryAfterMs?: number,
+    meta?: LokalnieWafErrorDetails
+  ) {
+    const safeUrl = redactErrorText(url);
+    const safeDetails = details !== undefined ? redactErrorText(details) : undefined;
     super(
-      `Request to ${url} was blocked by WAF / anti-bot protection (HTTP ${statusCode})${
-        details ? `: ${details}` : ''
+      `Request to ${safeUrl} was blocked by WAF / anti-bot protection (HTTP ${statusCode})${
+        safeDetails ? `: ${safeDetails}` : ''
       }`,
       'LOKALNIE_WAF_BLOCKED'
     );
-    this.url = url;
+    this.url = safeUrl;
     this.statusCode = statusCode;
     this.retryAfterMs = retryAfterMs;
+    this.source = meta?.source;
+    this.marker = meta?.marker;
+    this.retryAfterSource = meta?.retryAfterSource;
+    this.upstreamRetryAfter = sanitizeUpstreamRetryAfter(meta?.upstreamRetryAfter);
+    this.usedSessionCookies = meta?.usedSessionCookies;
+    this.strikeCount = meta?.strikeCount;
   }
 
   public override toJSON(): Record<string, unknown> {
@@ -141,6 +209,16 @@ export class LokalnieWafError extends LokalnieError {
       statusCode: this.statusCode,
       url: this.url,
       ...(this.retryAfterMs !== undefined ? { retryAfterMs: this.retryAfterMs } : {}),
+      ...(this.source !== undefined ? { source: this.source } : {}),
+      ...(this.marker !== undefined ? { marker: this.marker } : {}),
+      ...(this.retryAfterSource !== undefined ? { retryAfterSource: this.retryAfterSource } : {}),
+      ...(this.upstreamRetryAfter !== undefined
+        ? { upstreamRetryAfter: this.upstreamRetryAfter }
+        : {}),
+      ...(this.usedSessionCookies !== undefined
+        ? { usedSessionCookies: this.usedSessionCookies }
+        : {}),
+      ...(this.strikeCount !== undefined ? { strikeCount: this.strikeCount } : {}),
     };
   }
 }

@@ -58,6 +58,8 @@ export interface DiscoverEndingAuctionsResult<TDomain extends string = LokalnieD
   totalScanned: number;
   totalMatching: number;
   returnedCount: number;
+  partial?: boolean;
+  wafError?: Record<string, unknown>;
   listings: NormalizedListingSummary<TDomain>[];
 }
 
@@ -120,6 +122,8 @@ export class AuctionsService {
     const seenIds = new Set<string>();
     const scannedListings: NormalizedListingSummary<LokalnieDomain>[] = [];
     let pagesSwept = 0;
+    let partial = false;
+    let wafError: Record<string, unknown> | undefined;
 
     for (let page = 1; page <= maxPages; page++) {
       const { url, searchParams } = this.adapter.buildSearchUrl({
@@ -138,11 +142,24 @@ export class AuctionsService {
         maxPln: priceConversion?.effectiveMaxPrice,
       });
 
-      const response = await this.httpClient.requestText({
-        url,
-        domain,
-        searchParams,
-      });
+      let response: Awaited<ReturnType<LokalnieHttpClient['requestText']>>;
+      try {
+        response = await this.httpClient.requestText({
+          url,
+          domain,
+          searchParams,
+        });
+      } catch (error) {
+        if (error instanceof LokalnieWafError && pagesSwept > 0) {
+          partial = true;
+          wafError = error.toJSON();
+          logger.warn(
+            `WAF blocked ending-auctions sweep on page ${page}/${maxPages} after scanning ${pagesSwept} page(s); returning partial results.`
+          );
+          break;
+        }
+        throw error;
+      }
       pagesSwept += 1;
 
       const parsed = parseListingPageHtml(response.body, domain);
@@ -254,6 +271,8 @@ export class AuctionsService {
       totalScanned: scannedListings.length,
       totalMatching: matching.length,
       returnedCount: sliced.length,
+      ...(partial ? { partial: true } : {}),
+      ...(wafError ? { wafError } : {}),
       listings: sliced,
     };
   }

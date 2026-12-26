@@ -221,6 +221,9 @@ export function formatHelpText(): string {
     '  LOKALNIE_ALLOW_LIVE_BIDDING       Set "true" to enable live PUT /api/offers/biddings/{id} calls',
     '  LOKALNIE_MAX_BID_PLN              Optional hard server-side maximum bid ceiling in PLN',
     '  LOKALNIE_HTTP_TIMEOUT_MS          Upstream HTTP request timeout in ms (1000-120000)',
+    '  LOKALNIE_MIN_REQUEST_INTERVAL_MS  Min per-host delay between requests in ms (default: 900, 0 disables)',
+    '  LOKALNIE_MAX_REQUESTS_PER_MINUTE  Max requests per host per rolling 60s window (default: 20, 0 disables)',
+    '  LOKALNIE_WAF_COOLDOWN_MS          Max WAF circuit-breaker cooldown cap in ms (default: 300000)',
     '  LOKALNIE_EXCHANGE_RATES_JSON      Optional JSON map of currency rates per 1 PLN',
     '  LOKALNIE_LOG_LEVEL                Log level: debug, info, warn, error',
   ].join('\n');

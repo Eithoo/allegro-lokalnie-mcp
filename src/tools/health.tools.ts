@@ -15,7 +15,7 @@ import {
   type LokalnieDomain,
 } from '../config/domains.js';
 import { resolveToolMode, type LokalnieToolMode } from '../config/tool-mode.js';
-import { LokalnieHttpClient, type WafStatus } from '../http/client.js';
+import { LokalnieHttpClient, type RateLimitStatus, type WafStatus } from '../http/client.js';
 import { parseCookieString } from '../http/cookie-jar.js';
 import { LokalnieApiError, LokalnieWafError } from '../http/errors.js';
 import { maskProxyUrl, redactSensitiveText } from '../utils/formatters.js';
@@ -82,6 +82,7 @@ export interface HealthCheckReport {
   readonly liveBiddingEnabled: boolean;
   readonly authStatus: Record<string, DomainAuthHealth>;
   readonly wafStatus: Record<string, WafStatus>;
+  readonly rateLimit: Record<string, RateLimitStatus>;
   readonly autoRefresh: HealthAutoRefreshSummary;
   readonly probeResult?: HealthProbeResult;
 }
@@ -148,6 +149,7 @@ export async function performHealthCheck(
     const nowMs = Date.now();
     const authStatus: Record<string, DomainAuthHealth> = {};
     const wafStatus: Record<string, WafStatus> = {};
+    const rateLimit: Record<string, RateLimitStatus> = {};
 
     for (const domain of SUPPORTED_DOMAINS) {
       const stored = storeData.sessions[domain];
@@ -169,6 +171,7 @@ export async function performHealthCheck(
         };
       }
       wafStatus[domain] = httpClient.getWafStatus(domain);
+      rateLimit[domain] = httpClient.getRateLimitStatus(domain);
     }
 
     let probeResult: HealthProbeResult | undefined;
@@ -187,6 +190,7 @@ export async function performHealthCheck(
           maxRetries: 0,
           bypassWafCheck: true,
         });
+        probePromise.catch(() => undefined);
 
         const timeoutPromise = new Promise<never>((_, reject) => {
           probeTimer = setTimeout(() => {
@@ -229,6 +233,7 @@ export async function performHealthCheck(
           clearTimeout(probeTimer);
         }
         wafStatus[targetDomain] = httpClient.getWafStatus(targetDomain);
+        rateLimit[targetDomain] = httpClient.getRateLimitStatus(targetDomain);
       }
     }
 
@@ -292,6 +297,7 @@ export async function performHealthCheck(
       liveBiddingEnabled: process.env.LOKALNIE_ALLOW_LIVE_BIDDING?.trim().toLowerCase() === 'true',
       authStatus,
       wafStatus,
+      rateLimit,
       autoRefresh,
       ...(probeResult ? { probeResult } : {}),
     };
@@ -317,7 +323,7 @@ export function registerHealthTools(
     {
       title: 'Check Health',
       description:
-        '[No login required] Diagnostics and system health report for allegro-lokalnie-mcp: version, Node runtime, memory, tool mode, masked proxy status, live-bidding policy flag, auth session state, WAF cooldown state, and optional 3s network probe.',
+        '[No login required] Diagnostics and system health report for allegro-lokalnie-mcp: version, Node runtime, memory, tool mode, masked proxy status, live-bidding policy flag, auth session state, WAF cooldown state, per-host rate-limit pacing state, and optional 3s network probe.',
       inputSchema: checkHealthToolParameters,
       annotations: {
         readOnlyHint: true,

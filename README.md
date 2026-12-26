@@ -42,7 +42,7 @@ src/
 │   ├── api.ts            # Verified wire schemas for SSR JSON islands, REST & GraphQL
 │   └── domain.ts         # Cross-MCP normalized listing, auction, bid & account models
 ├── http/
-│   ├── client.ts         # HTTP/2 TLS client, maxSockets=2 pooling, SSRF/DNS & WAF breaker
+│   ├── client.ts         # HTTP/2 TLS client, per-host pacing/RPM, SSRF/DNS & adaptive WAF breaker
 │   ├── cookie-jar.ts     # Scoped _ui_key / _cmuid / wdctx cookie jar & cURL parser
 │   └── errors.ts         # Structured error hierarchy with inline credential redaction
 ├── auth/
@@ -63,7 +63,7 @@ src/
 │   ├── auctions.tools.ts # discover_ending_auctions, get_bidding_status, place_bid, list_my_bids
 │   ├── auth.tools.ts     # login_start, login_complete, get_auth_status (with autoRefresh), logout
 │   ├── favorites.tools.ts# list_favorites, add_favorite, remove_favorite, list/remove saved searches
-│   ├── health.tools.ts   # check_health diagnostics, masked proxy/webhook, autoRefresh & 3s probe
+│   ├── health.tools.ts   # check_health diagnostics, masked proxy/webhook, WAF/rateLimit & 3s probe
 │   ├── response.ts       # Standard MCP result wrapper & content blocks
 │   └── search.tools.ts   # search_listings_basic, search_listings, details, seller, similar, suggest
 ├── utils/                # Diacritic-folding keyword guards, grosze math, currency & LRU cache
@@ -92,7 +92,7 @@ All **10 public tools** work immediately without logging in; use the default `fu
 | `suggest_locations_and_categories` | — | City slugs (`citiesSuggestions`) & category search autocomplete (`searchSuggestions`) |
 | `discover_ending_auctions` | Yes | Sweeps narrow 2-segment leaf categories (`typ=licytacja`) & sorts active auctions soonest first |
 | `get_bidding_status`* | Yes | Anonymous SSR countdown & `+1.00 PLN` min bid; upgrades to `/api/offers/biddings/{id}` when authed |
-| `check_health` | — | Server health, Node runtime, masked proxy URL, WAF status & optional 3s reachability probe |
+| `check_health` | — | Server health, Node runtime, masked proxy URL, WAF & rate-limit status, optional 3s probe |
 | `get_auth_status` | — | Non-secret session status (`env` / `stored` / `none`) + optional remote check |
 
 *\*`get_bidding_status` uses anonymous SSR HTML fallback (`anonymous_ssr`) by default and automatically enriches via `GET /api/offers/biddings/{id}` (`authenticated_api`) when logged in. `get_auth_status` (`src/tools/auth.tools.ts`) and `check_health` (`src/tools/health.tools.ts`) also report non-secret `autoRefresh` telemetry (configured refresh mode, cooldown state, masked webhook status, keep-alive state, and manual-intervention flags).*
@@ -131,6 +131,15 @@ Live spending actions are protected by 6 independent safety layers (`dry_run` de
 4. **No Self-Outbidding:** `skip_if_winning` defaults to `true`.
 5. **Hard Budget Ceilings:** Validates `+100` grosze (`+1.00 PLN`) minimal step (or current price on 0-bid listings), caller `max_price_limit_pln`, and non-overridable server `LOKALNIE_MAX_BID_PLN`.
 6. **Dual Opt-In & Deduplication:** `dry_run: true` by default; `dry_run: false` requires explicit `LOKALNIE_ALLOW_LIVE_BIDDING=true`, issues zero retries on `PUT`, and deduplicates concurrent/repeat `idempotency_key` calls.
+
+---
+
+## 🚦 WAF Resilience & Batched Search
+
+- **Per-host pacing & rolling 60s window:** Requests are serialized per hostname (`LOKALNIE_MIN_REQUEST_INTERVAL_MS=900` + `0–300 ms` jitter, `LOKALNIE_MAX_REQUESTS_PER_MINUTE=20`), isolating CDN photo downloads (`a.allegroimg.com`) from SSR HTML traffic (`allegrolokalnie.pl`). Queued requests re-check the WAF breaker before dispatch so parallel callers fast-fail cleanly without hitting upstream.
+- **Adaptive WAF cooldown & diagnostics:** Upstream challenges (`allegrocaptcha`, `datadome`, `captcha-delivery`, `403`/`429`) honor clamped `Retry-After` headers (`5s–600s`) or escalate `30s -> 120s -> 300s` (capped by `LOKALNIE_WAF_COOLDOWN_MS`), attach non-secret metadata (`source`, `marker`, `retryAfterSource`, `strikeCount`, `usedSessionCookies`) to `LOKALNIE_WAF_BLOCKED`, surface `wafStatus` + `rateLimit` in `check_health`, and recover automatically on a clean `200` response (or `check_health({ probe_network: true })`).
+- **Partial preservation, fair batching & filtered counts:** Mid-batch, mid-pagination, mid-enrichment, and mid-sweep WAF trips return already-collected results with `partial: true`, `completedQueries`, `failedQuery`, `skippedQueries`, and `wafError`. Multi-query batches interleave round-robin, support `per_query_limit` (1–50), emit per-subquery `queryBreakdown`, and report post-filter `totalCount` alongside `upstreamTotalCount` and `totalCountScope` (`"filtered_exact"` or `"filtered_window"`).
+- **Batching best practices:** Avoid firing multiple batched `search_listings` / `search_listings_basic` calls in parallel against SSR targets — prefer a single `queries[]` call or sequential calls, and pair `per_query_limit` with `title_only: true` when mixing broad and niche queries.
 
 ---
 
@@ -215,6 +224,7 @@ const lokalnie = createLokalnieMcpServer({
 
 - **Flags:** `--help` (`-h`), `--version` (`-v`), `--check-health`, `--probe-network`, `--tool-mode <full|basic>`, `--domain <domain>`, `--debug`
 - **Env Vars (Core):** `LOKALNIE_TOOL_MODE`, `LOKALNIE_SESSION_COOKIE`, `LOKALNIE_AUTH_PATH`, `LOKALNIE_PROXY_URL`, `LOKALNIE_ALLOW_LIVE_BIDDING`, `LOKALNIE_MAX_BID_PLN`, `LOKALNIE_HTTP_TIMEOUT_MS`, `LOKALNIE_EXCHANGE_RATES_JSON`, `LOKALNIE_LOG_LEVEL`
+- **Env Vars (Pacing & WAF Resilience):** `LOKALNIE_MIN_REQUEST_INTERVAL_MS`, `LOKALNIE_MAX_REQUESTS_PER_MINUTE`, `LOKALNIE_WAF_COOLDOWN_MS`
 - **Env Vars (24/7 Session Resilience):** `LOKALNIE_AUTH_REFRESH_CMD`, `LOKALNIE_AUTH_REFRESH_TIMEOUT_MS`, `LOKALNIE_AUTH_REFRESH_COOLDOWN_MS`, `LOKALNIE_ALERT_WEBHOOK_URL`, `LOKALNIE_EXPIRY_ALERT_HOURS`, `LOKALNIE_KEEPALIVE_INTERVAL_MS`
 
 See [docs/installation.md](docs/installation.md) for defaults, webhook/refresh semantics, and non-secret `autoRefresh` telemetry exposed by `get_auth_status` and `check_health`.
@@ -225,7 +235,7 @@ See [docs/installation.md](docs/installation.md) for defaults, webhook/refresh s
 
 - **Installation, Docker & Daemon Config:** [docs/installation.md](docs/installation.md)
 - **Security Policy & Bidding Guardrails:** [docs/SECURITY.md](docs/SECURITY.md)
-- **Test Infrastructure (`15` suites / `112` tests):** [docs/test-infrastructure.md](docs/test-infrastructure.md)
+- **Test Infrastructure (`15` suites / `136` tests):** [docs/test-infrastructure.md](docs/test-infrastructure.md)
 - **Contributing Guidelines:** [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)
 - **Companion OLX Marketplace MCP:** [`olx-mcp-light`](https://github.com/Eithoo/olx-mcp-light)
 

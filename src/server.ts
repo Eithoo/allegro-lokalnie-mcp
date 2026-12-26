@@ -82,6 +82,7 @@ export function buildServerInstructions(toolMode: LokalnieToolMode, toolPrefix =
       `- ${prefix}get_listing_details`,
       `- ${prefix}discover_ending_auctions`,
       `- ${prefix}get_bidding_status (uses anonymous SSR by default; automatically enriches if authenticated)`,
+      `Batching tip: avoid firing multiple batched ${prefix}search_listings_basic calls in parallel against SSR targets — prefer a single \`queries[]\` call (with \`per_query_limit\`) or sequential calls so pacing is not saturated.`,
     ].join('\n');
   }
 
@@ -92,6 +93,7 @@ export function buildServerInstructions(toolMode: LokalnieToolMode, toolPrefix =
     `- ${prefix}search_listings_basic, ${prefix}search_listings, ${prefix}get_listing_details, ${prefix}get_seller_listings, ${prefix}get_similar_listings, ${prefix}suggest_locations_and_categories`,
     `- ${prefix}discover_ending_auctions, ${prefix}get_bidding_status (SSR fallback anonymous; auto-enriches if logged in)`,
     `- ${prefix}check_health, ${prefix}get_auth_status`,
+    `- Batching tip: avoid firing multiple batched ${prefix}search_listings* calls in parallel against SSR targets — prefer one \`queries[]\` call (with \`per_query_limit\` / \`title_only\`) or sequential calls so SSR pacing is not saturated.`,
     '',
     `2. Account / Requires login (\`_ui_key\` via \`${prefix}login_complete\` or \`LOKALNIE_SESSION_COOKIE\`):`,
     `- ${prefix}list_favorites, ${prefix}add_favorite, ${prefix}remove_favorite, ${prefix}list_saved_searches, ${prefix}remove_saved_search`,

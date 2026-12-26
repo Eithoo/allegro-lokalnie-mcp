@@ -244,6 +244,23 @@ export interface NormalizedListingDetails<TDomain extends string = LokalnieDomai
 }
 
 /**
+ * Scope describing whether `totalCount` reflects raw upstream totals, an exact
+ * post-filter count across all upstream pages, or a filtered count over the fetched window.
+ */
+export type TotalCountScope = 'upstream' | 'filtered_exact' | 'filtered_window';
+
+/**
+ * Per-query status and coverage breakdown emitted for batched `queries[]` searches.
+ */
+export interface BatchQueryBreakdown {
+  query: string;
+  status: 'ok' | 'waf_blocked' | 'skipped';
+  upstreamTotalCount?: number;
+  matchedCount: number;
+  returnedCount: number;
+}
+
+/**
  * Paginated search result envelope returned by `searchListings` and `getSellerListings`.
  */
 export interface NormalizedSearchResult<TDomain extends string = LokalnieDomain> {
@@ -251,6 +268,8 @@ export interface NormalizedSearchResult<TDomain extends string = LokalnieDomain>
   domain: TDomain;
   query?: string;
   totalCount: number;
+  upstreamTotalCount?: number;
+  totalCountScope?: TotalCountScope;
   returnedCount: number;
   offset: number;
   limit: number;
@@ -258,6 +277,12 @@ export interface NormalizedSearchResult<TDomain extends string = LokalnieDomain>
   resolvedCityId?: number | string;
   resolvedRegionId?: number | string;
   priceFilter?: ConvertedPriceFilter;
+  partial?: boolean;
+  completedQueries?: string[];
+  failedQuery?: string;
+  skippedQueries?: string[];
+  wafError?: Record<string, unknown>;
+  queryBreakdown?: BatchQueryBreakdown[];
   listings: Array<NormalizedListingSummary<TDomain> | NormalizedListingDetails<TDomain>>;
 }
 
@@ -292,7 +317,15 @@ export interface BasicSearchResult<TDomain extends string = LokalnieDomain> {
   domain: TDomain;
   query?: string;
   totalCount: number;
+  upstreamTotalCount?: number;
+  totalCountScope?: TotalCountScope;
   returnedCount: number;
+  partial?: boolean;
+  completedQueries?: string[];
+  failedQuery?: string;
+  skippedQueries?: string[];
+  wafError?: Record<string, unknown>;
+  queryBreakdown?: BatchQueryBreakdown[];
   listings: BasicListingSummary<TDomain>[];
 }
 

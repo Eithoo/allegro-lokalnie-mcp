@@ -18,9 +18,13 @@ import { z } from 'zod';
 import type { LokalnieAdapter } from '../adapters/lokalnie.js';
 import { DEFAULT_DOMAIN, DEFAULT_PAGE_SIZE, type LokalnieDomain, resolveSingleDomain } from '../config/domains.js';
 import type { LokalnieToolMode } from '../config/tool-mode.js';
+import { LokalnieWafError } from '../http/errors.js';
 import {
   type BasicSearchResult,
+  type BatchQueryBreakdown,
   ITEM_CONDITIONS,
+  type NormalizedListingDetails,
+  type NormalizedListingSummary,
   type NormalizedPrice,
   type NormalizedSearchResult,
   OFFER_SOURCES,
@@ -28,6 +32,7 @@ import {
   SELLER_TYPES,
   type SearchListingsParams,
   SORT_OPTIONS,
+  type TotalCountScope,
 } from '../types/domain.js';
 import { convertPriceExact, safeConvertPrice } from '../utils/currency.js';
 import {
@@ -121,7 +126,17 @@ export function toBasicSearchResult<TDomain extends string = LokalnieDomain>(
     domain: result.domain,
     ...(result.query !== undefined ? { query: result.query } : {}),
     totalCount: result.totalCount,
+    ...(result.upstreamTotalCount !== undefined
+      ? { upstreamTotalCount: result.upstreamTotalCount }
+      : {}),
+    ...(result.totalCountScope !== undefined ? { totalCountScope: result.totalCountScope } : {}),
     returnedCount: result.returnedCount,
+    ...(result.partial !== undefined ? { partial: result.partial } : {}),
+    ...(result.completedQueries !== undefined ? { completedQueries: result.completedQueries } : {}),
+    ...(result.failedQuery !== undefined ? { failedQuery: result.failedQuery } : {}),
+    ...(result.skippedQueries !== undefined ? { skippedQueries: result.skippedQueries } : {}),
+    ...(result.wafError !== undefined ? { wafError: result.wafError } : {}),
+    ...(result.queryBreakdown !== undefined ? { queryBreakdown: result.queryBreakdown } : {}),
     listings: result.listings.map((item) => ({
       platform: 'allegro_lokalnie',
       domain: item.domain ?? result.domain,
@@ -197,6 +212,18 @@ export function applyCurrencyNormalizationToListings<T extends { price: Normaliz
   });
 }
 
+type SearchListingEntry =
+  | NormalizedListingSummary<LokalnieDomain>
+  | NormalizedListingDetails<LokalnieDomain>;
+
+interface CompletedSubQuery {
+  queryIndex: number;
+  query: string;
+  result: NormalizedSearchResult<LokalnieDomain>;
+  matchedItems: SearchListingEntry[];
+  cappedItems: SearchListingEntry[];
+}
+
 async function executeSearchPipeline(
   adapter: LokalnieAdapter,
   options: {
@@ -204,6 +231,7 @@ async function executeSearchPipeline(
     searchQueries: string[];
     baseParams: Omit<SearchListingsParams<LokalnieDomain>, 'query' | 'limit'>;
     limit: number;
+    perQueryLimit?: number;
     offset: number;
     sortBy: SearchListingsParams['sortBy'];
     currency?: string;
@@ -216,6 +244,7 @@ async function executeSearchPipeline(
     searchQueries,
     baseParams,
     limit,
+    perQueryLimit,
     offset,
     sortBy,
     currency,
@@ -224,8 +253,8 @@ async function executeSearchPipeline(
   } = options;
 
   const hasKeywordFilters = Boolean(
-    (excludeTerms && excludeTerms.length > 0) ||
-      (requireAllTerms && requireAllTerms.length > 0)
+    excludeTerms?.some((t) => t.trim().length > 0) ||
+      requireAllTerms?.some((t) => t.trim().length > 0)
   );
   // 1 SSR page holds 60 items, so fetch up to 60 items when post-filtering by keywords.
   const fetchLimit = hasKeywordFilters
@@ -247,54 +276,283 @@ async function executeSearchPipeline(
     });
     filtered = applyCurrencyNormalizationToListings(filtered, currency);
     const sliced = filtered.slice(0, limit);
+
+    if (!hasKeywordFilters) {
+      return {
+        ...single,
+        listings: sliced,
+        returnedCount: sliced.length,
+        limit,
+      };
+    }
+
+    const effectiveFetchLimit = Math.min(fetchLimit, single.limit || fetchLimit);
+    const totalCountScope: TotalCountScope =
+      !single.partial &&
+      ((single.totalCountScope === 'filtered_exact' &&
+        single.listings.length >= single.totalCount) ||
+        (single.totalCountScope === undefined &&
+          offset === 0 &&
+          single.totalCount <= effectiveFetchLimit &&
+          single.listings.length < effectiveFetchLimit))
+        ? 'filtered_exact'
+        : 'filtered_window';
+
     return {
       ...single,
+      upstreamTotalCount: single.upstreamTotalCount ?? single.totalCount,
+      totalCount: filtered.length,
+      totalCountScope,
       listings: sliced,
       returnedCount: sliced.length,
       limit,
     };
   }
 
-  const subResults: NormalizedSearchResult<LokalnieDomain>[] = [];
+  // Avoid fetching unneeded detail pages when includeDetails + perQueryLimit are combined without keyword filters.
+  const subQueryFetchLimit =
+    baseParams.includeDetails && perQueryLimit !== undefined && !hasKeywordFilters
+      ? Math.min(fetchLimit, perQueryLimit)
+      : fetchLimit;
+
+  const completedEntries: CompletedSubQuery[] = [];
+  const breakdownByIndex = new Map<number, BatchQueryBreakdown>();
+  let partial = false;
+  let failedQuery: string | undefined;
+  let skippedQueries: string[] | undefined;
+  let wafError: Record<string, unknown> | undefined;
+
   for (let i = 0; i < searchQueries.length; i++) {
+    const currentQuery = searchQueries[i]!;
     if (i > 0 && DEFAULT_MULTI_QUERY_DELAY_MS > 0) {
       await delay(DEFAULT_MULTI_QUERY_DELAY_MS);
     }
-    subResults.push(
-      await adapter.searchListings({
+
+    try {
+      const subResult = await adapter.searchListings({
         ...baseParams,
-        query: searchQueries[i],
+        query: currentQuery,
         domain: resolvedDomain,
         offset,
         sortBy,
-        limit: fetchLimit,
-      })
-    );
+        limit: subQueryFetchLimit,
+      });
+
+      const keywordFiltered = filterListingKeywords(subResult.listings, {
+        excludeTerms,
+        requireAllTerms,
+      });
+      const normalized = applyCurrencyNormalizationToListings(keywordFiltered, currency);
+      const bucketSorted =
+        perQueryLimit !== undefined
+          ? sortListingItems(normalized, sortBy, currency)
+          : normalized;
+      const cappedItems =
+        perQueryLimit !== undefined ? bucketSorted.slice(0, perQueryLimit) : bucketSorted;
+
+      completedEntries.push({
+        queryIndex: i,
+        query: currentQuery,
+        result: subResult,
+        matchedItems: normalized,
+        cappedItems,
+      });
+
+      breakdownByIndex.set(i, {
+        query: currentQuery,
+        status: 'ok',
+        upstreamTotalCount: subResult.upstreamTotalCount ?? subResult.totalCount,
+        matchedCount:
+          !hasKeywordFilters && subResult.totalCountScope !== undefined
+            ? subResult.totalCount
+            : normalized.length,
+        returnedCount: 0,
+      });
+
+      if (subResult.partial) {
+        partial = true;
+        if (subResult.wafError) {
+          wafError = subResult.wafError;
+        }
+        const remaining = searchQueries.slice(i + 1);
+        skippedQueries = remaining;
+        for (let j = i + 1; j < searchQueries.length; j++) {
+          breakdownByIndex.set(j, {
+            query: searchQueries[j]!,
+            status: 'skipped',
+            matchedCount: 0,
+            returnedCount: 0,
+          });
+        }
+        break;
+      }
+    } catch (error) {
+      if (error instanceof LokalnieWafError) {
+        if (completedEntries.length === 0) {
+          throw error;
+        }
+        partial = true;
+        failedQuery = currentQuery;
+        skippedQueries = searchQueries.slice(i + 1);
+        wafError = error.toJSON();
+        breakdownByIndex.set(i, {
+          query: currentQuery,
+          status: 'waf_blocked',
+          matchedCount: 0,
+          returnedCount: 0,
+        });
+        for (let j = i + 1; j < searchQueries.length; j++) {
+          breakdownByIndex.set(j, {
+            query: searchQueries[j]!,
+            status: 'skipped',
+            matchedCount: 0,
+            returnedCount: 0,
+          });
+        }
+        break;
+      }
+      throw error;
+    }
   }
 
-  const deduplicated = deduplicateListings(
-    subResults.flatMap((r) => r.listings),
-    resolvedDomain
-  );
-  const keywordFiltered = filterListingKeywords(deduplicated, {
-    excludeTerms,
-    requireAllTerms,
-  });
-  const normalized = applyCurrencyNormalizationToListings(keywordFiltered, currency);
-  const sorted = sortListingItems(normalized, sortBy, currency);
+  // Round-robin interleave across completed sub-query buckets before deduplication
+  // so relevance/nearest preserve balanced coverage across all queries.
+  const interleaved: Array<{ queryIndex: number; listing: SearchListingEntry }> = [];
+  let maxBucketLen = 0;
+  for (const entry of completedEntries) {
+    if (entry.cappedItems.length > maxBucketLen) {
+      maxBucketLen = entry.cappedItems.length;
+    }
+  }
+  for (let rank = 0; rank < maxBucketLen; rank++) {
+    for (const entry of completedEntries) {
+      const listing = entry.cappedItems[rank];
+      if (listing !== undefined) {
+        interleaved.push({ queryIndex: entry.queryIndex, listing });
+      }
+    }
+  }
+
+  const seenKeys = new Set<string>();
+  const listingOriginQueryIndex = new Map<string, number>();
+  const deduplicated: SearchListingEntry[] = [];
+
+  for (const candidate of interleaved) {
+    const key = getListingCompositeKey(candidate.listing, resolvedDomain);
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      listingOriginQueryIndex.set(key, candidate.queryIndex);
+      deduplicated.push(candidate.listing);
+    }
+  }
+
+  const sorted = sortListingItems(deduplicated, sortBy, currency);
   const sliced = sorted.slice(0, limit);
+
+  for (const item of sliced) {
+    const key = getListingCompositeKey(item, resolvedDomain);
+    const originIdx = listingOriginQueryIndex.get(key);
+    if (originIdx !== undefined) {
+      const entry = breakdownByIndex.get(originIdx);
+      if (entry) {
+        entry.returnedCount += 1;
+      }
+    }
+  }
+
+  const queryBreakdown: BatchQueryBreakdown[] = searchQueries.map(
+    (q, idx) =>
+      breakdownByIndex.get(idx) ?? {
+        query: q,
+        status: 'skipped',
+        matchedCount: 0,
+        returnedCount: 0,
+      }
+  );
+
+  const allMatchedDeduplicatedCount =
+    perQueryLimit !== undefined
+      ? deduplicateListings(
+          completedEntries.flatMap((e) => e.matchedItems),
+          resolvedDomain
+        ).length
+      : deduplicated.length;
+
+  const anyClientSideFiltered =
+    hasKeywordFilters || completedEntries.some((e) => e.result.totalCountScope !== undefined);
+
+  const sumUpstreamTotalCount = completedEntries.reduce(
+    (sum, e) => sum + (e.result.upstreamTotalCount ?? e.result.totalCount),
+    0
+  );
+
+  const allSubQueriesExact =
+    !partial &&
+    completedEntries.every((entry) => {
+      const sub = entry.result;
+      if (sub.partial) {
+        return false;
+      }
+      const effectiveSubLimit = Math.min(subQueryFetchLimit, sub.limit || subQueryFetchLimit);
+      if (sub.totalCountScope === 'filtered_exact') {
+        return sub.listings.length >= sub.totalCount;
+      }
+      if (sub.totalCountScope === 'filtered_window') {
+        return false;
+      }
+      return (
+        offset === 0 &&
+        sub.totalCount <= effectiveSubLimit &&
+        sub.listings.length < effectiveSubLimit
+      );
+    });
+
+  const maxSubMatchedCount = completedEntries.reduce((max, entry) => {
+    const breakdown = breakdownByIndex.get(entry.queryIndex);
+    return Math.max(max, breakdown?.matchedCount ?? entry.matchedItems.length);
+  }, 0);
+
+  const resolvedTotalCount = anyClientSideFiltered
+    ? Math.max(allMatchedDeduplicatedCount, maxSubMatchedCount)
+    : Math.max(...completedEntries.map((e) => e.result.totalCount), allMatchedDeduplicatedCount);
+
+  const resolvedCategoryId = completedEntries.find(
+    (e) => e.result.resolvedCategoryId !== undefined
+  )?.result.resolvedCategoryId;
+  const resolvedCityId = completedEntries.find(
+    (e) => e.result.resolvedCityId !== undefined
+  )?.result.resolvedCityId;
+  const priceFilter = completedEntries.find(
+    (e) => e.result.priceFilter !== undefined
+  )?.result.priceFilter;
 
   return {
     platform: 'allegro_lokalnie',
     domain: resolvedDomain,
     query: searchQueries.join(', '),
-    totalCount: Math.max(...subResults.map((r) => r.totalCount), deduplicated.length),
+    totalCount: resolvedTotalCount,
+    ...(anyClientSideFiltered
+      ? {
+          upstreamTotalCount: Math.max(sumUpstreamTotalCount, resolvedTotalCount),
+          totalCountScope: allSubQueriesExact ? 'filtered_exact' : 'filtered_window',
+        }
+      : {}),
     returnedCount: sliced.length,
     offset,
     limit,
-    resolvedCategoryId: subResults.find((r) => r.resolvedCategoryId)?.resolvedCategoryId,
-    resolvedCityId: subResults.find((r) => r.resolvedCityId)?.resolvedCityId,
-    priceFilter: subResults.find((r) => r.priceFilter)?.priceFilter,
+    ...(resolvedCategoryId !== undefined ? { resolvedCategoryId } : {}),
+    ...(resolvedCityId !== undefined ? { resolvedCityId } : {}),
+    ...(priceFilter !== undefined ? { priceFilter } : {}),
+    ...(partial
+      ? {
+          partial: true,
+          completedQueries: completedEntries.map((e) => e.query),
+          ...(failedQuery !== undefined ? { failedQuery } : {}),
+          skippedQueries: skippedQueries ?? [],
+          ...(wafError !== undefined ? { wafError } : {}),
+        }
+      : {}),
+    queryBreakdown,
     listings: sliced,
   };
 }
@@ -315,7 +573,7 @@ export function registerSearchTools(
     {
       title: 'Search Listings (Basic)',
       description:
-        '[No login required] Fast, token-efficient Allegro Lokalnie search by keyword(s), price range (with automatic currency conversion), category preset, location, and offer type. Defaults source="lokalnie" to filter out commercial Allegro B2C clutter.',
+        '[No login required] Fast, token-efficient Allegro Lokalnie search by keyword(s), price range (auto currency conversion), category, location, and offer type (default source="lokalnie"). Prefer one queries[] batch or sequential calls over parallel batched calls; use per_query_limit when mixing broad and niche queries.',
       inputSchema: {
         query: z.string().optional().describe('Search keywords (e.g. "thinkpad t480", "rtx 3060")'),
         queries: z
@@ -323,6 +581,13 @@ export function registerSearchTools(
           .max(10)
           .optional()
           .describe('Batch multiple search queries into a single deduplicated result set'),
+        per_query_limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(50)
+          .optional()
+          .describe('Max listings contributed per sub-query when batching queries[] (1-50)'),
         domain: z
           .string()
           .default(DEFAULT_DOMAIN)
@@ -374,6 +639,7 @@ export function registerSearchTools(
     async ({
       query,
       queries,
+      per_query_limit,
       domain,
       source,
       offer_type,
@@ -402,6 +668,7 @@ export function registerSearchTools(
             cityId: location,
           },
           limit,
+          perQueryLimit: per_query_limit,
           offset,
           sortBy: sort_by,
           currency,
@@ -418,7 +685,7 @@ export function registerSearchTools(
       {
         title: 'Search Listings (Advanced)',
         description:
-          '[No login required] Advanced Allegro Lokalnie search with full filtering: condition (new, very_good, used, damaged), offer_type, source, location radius, seller_type, exclude_promoted, title_only, keyword boundary filters, deep detail enrichment, and base64 image inspection.',
+          '[No login required] Advanced Allegro Lokalnie search with full filtering: condition (new, very_good, used, damaged), offer_type, source, location radius, seller_type, exclude_promoted, title_only, keyword boundary filters, deep detail enrichment, and base64 image inspection. Avoid firing multiple batched calls in parallel against SSR targets (prefer one queries[] batch or sequential calls); use per_query_limit and title_only=true when mixing generic and niche queries.',
         inputSchema: {
           query: z.string().optional().describe('Search keywords'),
           queries: z
@@ -426,6 +693,13 @@ export function registerSearchTools(
             .max(10)
             .optional()
             .describe('Batch multiple queries into one deduplicated result set'),
+          per_query_limit: z
+            .number()
+            .int()
+            .min(1)
+            .max(50)
+            .optional()
+            .describe('Max listings contributed per sub-query when batching queries[] (1-50)'),
           domain: z.string().default(DEFAULT_DOMAIN).describe('Allegro Lokalnie domain'),
           source: z
             .enum(OFFER_SOURCES)
@@ -495,6 +769,7 @@ export function registerSearchTools(
       async ({
         query,
         queries,
+        per_query_limit,
         domain,
         source,
         offer_type,
@@ -539,6 +814,7 @@ export function registerSearchTools(
               titleOnly: title_only,
             },
             limit,
+            perQueryLimit: per_query_limit,
             offset,
             sortBy: sort_by,
             currency,
@@ -546,12 +822,23 @@ export function registerSearchTools(
             requireAllTerms: require_all_terms,
           });
 
-          if (include_images) {
-            const imageBlocks = await adapter.fetchListingImageBlocks(finalResult.listings, {
-              maxImagesPerListing: max_images_per_listing,
-              maxTotalImages: 20,
-            });
-            return withExtraContent(finalResult, imageBlocks);
+          if (include_images && !(finalResult.partial && finalResult.wafError)) {
+            try {
+              const imageBlocks = await adapter.fetchListingImageBlocks(finalResult.listings, {
+                maxImagesPerListing: max_images_per_listing,
+                maxTotalImages: 20,
+              });
+              return withExtraContent(finalResult, imageBlocks);
+            } catch (error) {
+              if (error instanceof LokalnieWafError) {
+                return {
+                  ...finalResult,
+                  partial: true,
+                  wafError: finalResult.wafError ?? error.toJSON(),
+                };
+              }
+              throw error;
+            }
           }
 
           return finalResult;
