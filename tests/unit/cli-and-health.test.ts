@@ -11,7 +11,7 @@ import { AuthStorage } from '../../src/auth/storage.js';
 import { LokalnieHttpClient, type HttpRequester } from '../../src/http/client.js';
 import { formatHelpText, handleCliCommand, parseCliArgs } from '../../src/index.js';
 import { createLokalnieMcpServer } from '../../src/server.js';
-import { performHealthCheck } from '../../src/tools/health.tools.js';
+import { performHealthCheck, PROBE_TIMEOUT_MS } from '../../src/tools/health.tools.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -31,6 +31,9 @@ describe('Milestone 6 — Diagnostics, Server Factory & Strict CLI', () => {
     delete process.env.LOKALNIE_EXPIRY_ALERT_HOURS;
     delete process.env.LOKALNIE_KEEPALIVE_INTERVAL_MS;
     delete process.env.LOKALNIE_AUTH_PATH;
+    delete process.env.LOKALNIE_MIN_REQUEST_INTERVAL_MS;
+    delete process.env.LOKALNIE_MAX_REQUESTS_PER_MINUTE;
+    delete process.env.LOKALNIE_WAF_COOLDOWN_MS;
     while (createdClients.length > 0) {
       createdClients.pop()?.destroy();
     }
@@ -222,6 +225,9 @@ describe('Milestone 6 — Diagnostics, Server Factory & Strict CLI', () => {
     expect(help).toContain('LOKALNIE_ALERT_WEBHOOK_URL');
     expect(help).toContain('LOKALNIE_EXPIRY_ALERT_HOURS');
     expect(help).toContain('LOKALNIE_KEEPALIVE_INTERVAL_MS');
+    expect(help).toContain('LOKALNIE_MIN_REQUEST_INTERVAL_MS');
+    expect(help).toContain('LOKALNIE_MAX_REQUESTS_PER_MINUTE');
+    expect(help).toContain('LOKALNIE_WAF_COOLDOWN_MS');
 
     tempDir = await fs.mkdtemp(path.join(ROOT_DIR, '.tmp-health-ar-'));
     const storage = new AuthStorage(path.join(tempDir, 'auth.json'));
@@ -273,6 +279,128 @@ describe('Milestone 6 — Diagnostics, Server Factory & Strict CLI', () => {
       expect(JSON.stringify(report.autoRefresh)).not.toContain('super_secret_token');
     } finally {
       authManager.stopKeepAlive();
+    }
+  });
+
+  it('reports per-domain rateLimit state and enriched wafStatus with clean probe_network recovery', async () => {
+    tempDir = await fs.mkdtemp(path.join(ROOT_DIR, '.tmp-health-waf-'));
+    const storage = new AuthStorage(path.join(tempDir, 'auth.json'));
+
+    const requester = vi
+      .fn<HttpRequester>()
+      .mockResolvedValueOnce({
+        statusCode: 429,
+        headers: { 'retry-after': '40' },
+        body: '<html>allegrocaptcha</html>',
+      })
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        headers: {},
+        body: '<html>recovered ok</html>',
+      });
+
+    const http = new LokalnieHttpClient({
+      requester,
+      baseRetryDelayMs: 0,
+      minRequestIntervalMs: 0,
+      maxRequestsPerMinute: 25,
+    });
+    createdClients.push(http);
+
+    // First probe trips WAF and populates enriched wafStatus + rateLimit
+    const degraded = await performHealthCheck({
+      probeNetwork: true,
+      httpClient: http,
+      authStorage: storage,
+    });
+    expect(degraded.status).toBe('degraded');
+    expect(degraded.wafStatus['allegrolokalnie.pl']).toMatchObject({
+      domain: 'allegrolokalnie.pl',
+      blocked: true,
+      strikeCount: 1,
+      lastStatusCode: 429,
+      lastMarker: 'allegrocaptcha',
+      lastRetryAfterSource: 'header',
+      lastUpstreamRetryAfter: '40',
+    });
+    expect(degraded.wafStatus['allegrolokalnie.pl']?.lastBlockedAt).toBeDefined();
+    expect(degraded.rateLimit['allegrolokalnie.pl']).toEqual({
+      domain: 'allegrolokalnie.pl',
+      minRequestIntervalMs: 0,
+      maxRequestsPerMinute: 25,
+      recentRequestsInWindow: 1,
+      queuedRequests: 0,
+    });
+
+    // Clean bypassWafCheck probe clears cooldown and restores status='ok'
+    const recovered = await performHealthCheck({
+      probeNetwork: true,
+      httpClient: http,
+      authStorage: storage,
+    });
+    expect(recovered.status).toBe('ok');
+    expect(recovered.probeResult?.success).toBe(true);
+    expect(recovered.wafStatus['allegrolokalnie.pl']).toEqual({
+      domain: 'allegrolokalnie.pl',
+      blocked: false,
+    });
+    expect(recovered.rateLimit['allegrolokalnie.pl']).toMatchObject({
+      recentRequestsInWindow: 2,
+      queuedRequests: 0,
+    });
+  });
+
+  it('prevents unhandled rejection when probe_network times out before the underlying request rejects', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      tempDir = await fs.mkdtemp(path.join(ROOT_DIR, '.tmp-health-timeout-'));
+      const storage = new AuthStorage(path.join(tempDir, 'auth.json'));
+
+      let resolveStarted!: () => void;
+      const probeStarted = new Promise<void>((resolve) => {
+        resolveStarted = resolve;
+      });
+      let rejectProbe!: (err: Error) => void;
+      const requester = vi.fn<HttpRequester>().mockImplementation(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectProbe = reject;
+            resolveStarted();
+          })
+      );
+      const http = new LokalnieHttpClient({
+        requester,
+        baseRetryDelayMs: 0,
+        minRequestIntervalMs: 0,
+      });
+      createdClients.push(http);
+
+      const reportPromise = performHealthCheck({
+        probeNetwork: true,
+        httpClient: http,
+        authStorage: storage,
+      });
+
+      await probeStarted;
+      await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+      const report = await reportPromise;
+      expect(report.status).toBe('degraded');
+      expect(report.probeResult?.success).toBe(false);
+      expect(report.probeResult?.error).toMatch(/timed out/i);
+
+      // Underlying probe rejects AFTER Promise.race already settled on timeout
+      rejectProbe(new Error('late socket error'));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      vi.useRealTimers();
     }
   });
 });

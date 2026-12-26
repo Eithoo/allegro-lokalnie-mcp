@@ -200,6 +200,39 @@ describe('Code Quality, LruCache & Edge-Case Guards', () => {
         statusCode: 429,
         retryAfterMs: 300_000,
       });
+      expect(wafErr.toJSON().source).toBeUndefined();
+      expect(wafErr.toJSON().marker).toBeUndefined();
+
+      const richWafErr = new LokalnieWafError(
+        'https://user:s3cr3t@allegrolokalnie.pl/oferty?_ui_key=SFMyNTY.secret.url',
+        429,
+        'Blocked with Cookie: _ui_key=SFMyNTY.secret.detail',
+        45_000,
+        {
+          source: 'upstream',
+          marker: 'allegrocaptcha',
+          retryAfterSource: 'header',
+          upstreamRetryAfter: `45 _ui_key=SFMyNTY.secret.hdr ${'x'.repeat(200)}`,
+          usedSessionCookies: true,
+          strikeCount: 2,
+        }
+      );
+      const richWafJson = richWafErr.toJSON();
+      expect(richWafJson).toMatchObject({
+        code: 'LOKALNIE_WAF_BLOCKED',
+        statusCode: 429,
+        retryAfterMs: 45_000,
+        source: 'upstream',
+        marker: 'allegrocaptcha',
+        retryAfterSource: 'header',
+        usedSessionCookies: true,
+        strikeCount: 2,
+      });
+      expect((richWafJson.upstreamRetryAfter as string).length).toBeLessThanOrEqual(128);
+      expect(JSON.stringify(richWafJson)).not.toContain('s3cr3t');
+      expect(JSON.stringify(richWafJson)).not.toContain('secret.url');
+      expect(JSON.stringify(richWafJson)).not.toContain('secret.detail');
+      expect(JSON.stringify(richWafJson)).not.toContain('secret.hdr');
 
       const toolResult = toToolError(wafErr);
       expect(toolResult.isError).toBe(true);
