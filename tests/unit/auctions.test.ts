@@ -379,4 +379,55 @@ describe('Milestone 4 — AuctionsService, Bidding Guardrails & Account Parsers'
       pricePln: 850,
     });
   });
+
+  it('returns partial ending-auction results on mid-sweep WAF and rethrows when page 1 fails', async () => {
+    const gpuHtml = await readFixture('oferty-gpus-auctions.html');
+    const seenPages: number[] = [];
+
+    const midSweepRequester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const sp = opts.searchParams as Record<string, unknown> | undefined;
+      const page = Number(sp?.page ?? 1);
+      seenPages.push(page);
+      if (page === 1) {
+        return { statusCode: 200, headers: {}, body: gpuHtml };
+      }
+      return { statusCode: 429, headers: {}, body: 'allegrocaptcha challenge' };
+    });
+
+    const nowMs = Date.parse('2026-11-29T20:00:00.000Z');
+    const { service } = await createService(midSweepRequester, nowMs);
+
+    const partialRes = await service.discoverEndingAuctions({
+      category: 'gpus',
+      maxMinutesLeft: 180,
+      maxPages: 3,
+      limit: 10,
+    });
+
+    expect(seenPages).toEqual([1, 2]);
+    expect(partialRes.pagesSwept).toBe(1);
+    expect(partialRes.totalScanned).toBe(60);
+    expect(partialRes.listings.length).toBeGreaterThan(0);
+    expect(partialRes.partial).toBe(true);
+    expect(partialRes.wafError).toMatchObject({
+      error: true,
+      code: 'LOKALNIE_WAF_BLOCKED',
+      statusCode: 429,
+    });
+
+    // Page 1 failure must rethrow LokalnieWafError (0 pages swept)
+    const page1FailRequester = vi.fn<HttpRequester>().mockResolvedValue({
+      statusCode: 429,
+      headers: {},
+      body: 'allegrocaptcha challenge',
+    });
+    const { service: failingService } = await createService(page1FailRequester, nowMs);
+    await expect(
+      failingService.discoverEndingAuctions({
+        category: 'gpus',
+        maxMinutesLeft: 180,
+        maxPages: 3,
+      })
+    ).rejects.toThrow(LokalnieWafError);
+  });
 });
