@@ -53,6 +53,8 @@ describe('Integration — Full & Basic MCP Server Tool Surface over InMemoryTran
     try {
       const instructions = client.getInstructions() ?? '';
       expect(instructions).toMatch(/no login required/i);
+      expect(instructions).toMatch(/queries\[\]/i);
+      expect(instructions).toMatch(/parallel/i);
       expect(instructions).not.toMatch(/login_start|login_complete/i);
 
       const listed = await client.listTools();
@@ -66,6 +68,11 @@ describe('Integration — Full & Basic MCP Server Tool Surface over InMemoryTran
           openWorldHint: true,
         });
       }
+      const basicSearchTool = listed.tools.find((t) => t.name === 'search_listings_basic');
+      expect(basicSearchTool?.description).toMatch(/per_query_limit/);
+      expect(
+        (basicSearchTool?.inputSchema as { properties?: Record<string, unknown> })?.properties
+      ).toHaveProperty('per_query_limit');
 
       const r1 = await client.callTool({
         name: 'search_listings_basic',
@@ -123,9 +130,17 @@ describe('Integration — Full & Basic MCP Server Tool Surface over InMemoryTran
       expect(instructions).toContain('Public / No login required');
       expect(instructions).toContain('Requires login');
       expect(instructions).toContain('Session setup');
+      expect(instructions).toMatch(/queries\[\]/i);
+      expect(instructions).toMatch(/parallel/i);
 
       const listed = await client.listTools();
       expect(listed.tools).toHaveLength(20);
+      const advancedSearchTool = listed.tools.find((t) => t.name === 'search_listings');
+      expect(advancedSearchTool?.description).toMatch(/per_query_limit/);
+      expect(advancedSearchTool?.description).toMatch(/parallel/i);
+      expect(
+        (advancedSearchTool?.inputSchema as { properties?: Record<string, unknown> })?.properties
+      ).toHaveProperty('per_query_limit');
 
       const descriptionsByName = new Map(listed.tools.map((t) => [t.name, t.description ?? '']));
       const expectedPrefixes: Record<string, string> = {

@@ -30,6 +30,7 @@ import type {
   NormalizedSearchResult,
   OfferType,
   SearchListingsParams,
+  TotalCountScope,
 } from '../types/domain.js';
 import {
   convertPriceExact,
@@ -362,7 +363,10 @@ export class LokalnieAdapter {
     const cappedPages = Math.min(MAX_SEARCH_PAGES_PER_CALL, Math.max(1, pagesToFetch));
 
     const collected: NormalizedListingSummary<LokalnieDomain>[] = [];
-    let totalCount = 0;
+    let rawUpstreamTotalCount = 0;
+    let hasMoreUpstream = false;
+    let partial = false;
+    let wafError: Record<string, unknown> | undefined;
 
     for (let i = 0; i < cappedPages; i++) {
       const pageNum = startPage + i;
@@ -377,25 +381,54 @@ export class LokalnieAdapter {
         maxPln: priceConversion?.effectiveMaxPrice,
       });
 
-      const response = await this.httpClient.requestText({
-        url,
-        domain,
-        searchParams,
-      });
+      let response: Awaited<ReturnType<LokalnieHttpClient['requestText']>>;
+      try {
+        response = await this.httpClient.requestText({
+          url,
+          domain,
+          searchParams,
+        });
+      } catch (error) {
+        if (error instanceof LokalnieWafError && i > 0 && collected.length > 0) {
+          partial = true;
+          wafError = error.toJSON();
+          hasMoreUpstream = true;
+          logger.warn(
+            `WAF blocked search pagination on page ${pageNum}; preserving ${collected.length} collected listing(s).`
+          );
+          break;
+        }
+        throw error;
+      }
       this.captureCsrfFromHtml(domain, response.body);
 
       const parsed = parseListingPageHtml(response.body, domain);
       if (i === 0) {
-        totalCount = parsed.totalCount;
+        rawUpstreamTotalCount = parsed.totalCount;
       }
 
       const sliceStart = i === 0 ? startIndexInPage : 0;
       collected.push(...parsed.listings.slice(sliceStart));
 
-      if (!parsed.navigation?.has_next_page || parsed.listings.length === 0) {
+      const hasNextPage = Boolean(parsed.navigation?.has_next_page) && parsed.listings.length > 0;
+      hasMoreUpstream =
+        parsed.navigation !== undefined
+          ? hasNextPage
+          : rawUpstreamTotalCount > offset + collected.length && parsed.listings.length > 0;
+      if (!hasNextPage) {
         break;
       }
     }
+
+    const hasExplicitClientFilter = Boolean(
+      params.excludePromoted ||
+        params.sellerType ||
+        params.deliveryOnly ||
+        (params.titleOnly && params.query?.trim()) ||
+        (priceConversion?.isConverted &&
+          (priceConversion.originalMinPrice !== undefined ||
+            priceConversion.originalMaxPrice !== undefined))
+    );
 
     let filtered = collected;
 
@@ -415,6 +448,7 @@ export class LokalnieAdapter {
     }
 
     // Enforce local PLN bounds strictly in case sponsored/promoted slots ignored query filters
+    const preLocalPriceCount = filtered.length;
     if (priceConversion?.effectiveMinPrice !== undefined) {
       filtered = filtered.filter(
         (item) =>
@@ -427,6 +461,7 @@ export class LokalnieAdapter {
           item.price.amount !== null && item.price.amount <= priceConversion.effectiveMaxPrice!
       );
     }
+    let localPriceBoundsDropped = filtered.length < preLocalPriceCount;
 
     // Exact post-conversion currency bound check (drops Math.ceil overshoot items)
     if (priceConversion) {
@@ -446,18 +481,29 @@ export class LokalnieAdapter {
     let finalListings: Array<
       NormalizedListingSummary<LokalnieDomain> | NormalizedListingDetails<LokalnieDomain>
     > = sliced;
+    let postEnrichmentDropped = 0;
 
-    if (params.includeDetails && sliced.length > 0) {
+    if (params.includeDetails && sliced.length > 0 && !partial) {
       const enriched: Array<
         NormalizedListingSummary<LokalnieDomain> | NormalizedListingDetails<LokalnieDomain>
       > = [];
-      for (const summary of sliced) {
+      for (let i = 0; i < sliced.length; i++) {
+        const summary = sliced[i]!;
         try {
           const detail = await this.getListingDetails(summary.url, domain);
           enriched.push(detail);
         } catch (error) {
-          if (error instanceof LokalnieWafError || error instanceof LokalnieAuthError) {
+          if (error instanceof LokalnieAuthError) {
             throw error;
+          }
+          if (error instanceof LokalnieWafError) {
+            partial = true;
+            wafError = error.toJSON();
+            logger.warn(
+              `WAF blocked detail enrichment at listing ${i + 1}/${sliced.length} (${summary.id}); preserving remaining summaries.`
+            );
+            enriched.push(...sliced.slice(i));
+            break;
           }
           logger.warn(
             `Failed to enrich listing ${summary.id}: ${error instanceof Error ? error.message : String(error)}`
@@ -468,6 +514,7 @@ export class LokalnieAdapter {
       finalListings = enriched;
 
       // Re-apply price bounds after enrichment if price shifted
+      const prePostEnrichmentCount = finalListings.length;
       if (priceConversion?.effectiveMinPrice !== undefined) {
         finalListings = finalListings.filter(
           (item) =>
@@ -482,6 +529,10 @@ export class LokalnieAdapter {
       }
       if (priceConversion) {
         finalListings = filterListingsByConvertedPrice(finalListings, priceConversion);
+      }
+      postEnrichmentDropped = prePostEnrichmentCount - finalListings.length;
+      if (postEnrichmentDropped > 0) {
+        localPriceBoundsDropped = true;
       }
     }
 
@@ -522,11 +573,30 @@ export class LokalnieAdapter {
       });
     }
 
+    const clientSideFiltered = hasExplicitClientFilter || localPriceBoundsDropped;
+    const upstreamTotalCount = Math.max(rawUpstreamTotalCount, collected.length);
+    const resolvedTotalCount = clientSideFiltered
+      ? Math.max(finalListings.length, filtered.length - postEnrichmentDropped)
+      : Math.max(rawUpstreamTotalCount, finalListings.length);
+    const totalCountScope: TotalCountScope | undefined = clientSideFiltered
+      ? offset === 0 &&
+        !hasMoreUpstream &&
+        !(postEnrichmentDropped > 0 && filtered.length > sliced.length)
+        ? 'filtered_exact'
+        : 'filtered_window'
+      : undefined;
+
     return {
       platform: 'allegro_lokalnie',
       domain,
       ...(params.query ? { query: params.query } : {}),
-      totalCount: Math.max(totalCount, finalListings.length),
+      totalCount: resolvedTotalCount,
+      ...(clientSideFiltered
+        ? {
+            upstreamTotalCount,
+            totalCountScope,
+          }
+        : {}),
       returnedCount: finalListings.length,
       offset,
       limit,
@@ -537,6 +607,8 @@ export class LokalnieAdapter {
             priceFilter: priceConversion,
           }
         : {}),
+      ...(partial ? { partial: true } : {}),
+      ...(wafError ? { wafError } : {}),
       listings: finalListings,
     };
   }
