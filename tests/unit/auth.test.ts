@@ -47,7 +47,7 @@ describe('Milestone 2 — AuthStorage, AuthManager & 4 Auth Tools', () => {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   });
 
-  it('distinguishes anonymous current_user: {} from authenticated konto HTML using cheerio', async () => {
+  it('distinguishes anonymous current_user: {} from authenticated konto HTML using node-html-parser', async () => {
     const anonHtml = await fs.readFile(path.join(FIXTURES_DIR, 'oferty-gpus-auctions.html'), 'utf-8');
     const anonState = extractAuthStateFromHtml(anonHtml);
     expect(anonState.authenticated).toBe(false);
@@ -308,6 +308,55 @@ describe('Milestone 2 — AuthStorage, AuthManager & 4 Auth Tools', () => {
       expect(logoutRes.cleared).toBe(true);
       const finalStatus = await manager.getAuthStatus('allegrolokalnie.pl', false);
       expect(finalStatus.authenticated).toBe(false);
+    });
+  });
+
+  describe('node-html-parser Auth Extraction Regressions', () => {
+    it('decodes HTML-encoded data-config entities once without double-decoding &amp;quot;', () => {
+      const doubleQuotedAttrHtml = `<!DOCTYPE html><html data-config="{&quot;current_user&quot;:{&quot;id&quot;:&quot;user-&amp;quot;1&#39;&quot;,&quot;allegro_id&quot;:4242},&quot;user_token&quot;:&quot;tok-1&quot;}"><head><meta name="csrf-token" content="csrf&#39;token&amp;1"></head><body></body></html>`;
+      const state = extractAuthStateFromHtml(doubleQuotedAttrHtml);
+
+      expect(state.authenticated).toBe(true);
+      expect(state.userId).toBe('user-&quot;1\'');
+      expect(state.allegroId).toBe(4242);
+      expect(state.hasUserToken).toBe(true);
+      expect(state.csrfToken).toBe('csrf\'token&1');
+
+      const singleQuotedAttrHtml = `<html data-config='{"current_user":{"id":"u-&amp;quot;2&#39;","allegro_id":7},"user_token":"tok-2"}'></html>`;
+      const singleQuotedState = extractAuthStateFromHtml(singleQuotedAttrHtml);
+      expect(singleQuotedState.authenticated).toBe(true);
+      expect(singleQuotedState.userId).toBe('u-&quot;2\'');
+      expect(singleQuotedState.allegroId).toBe(7);
+      expect(singleQuotedState.hasUserToken).toBe(true);
+    });
+
+    it('produces identical auth state for partial <html data-config> fragments and full <!DOCTYPE html> documents', () => {
+      const config = JSON.stringify({
+        current_user: { id: 'partial-user-1', allegro_id: 98765 },
+        user_token: 'tok-partial',
+      });
+      const partialHtml = `<html data-config='${config}'><head><meta name="csrf-token" content="csrf-abc"></head>`;
+      const fullHtml = `<!DOCTYPE html><html lang="pl" data-config='${config}'><head><meta name="csrf-token" content="csrf-abc"></head><body><main>OK</main></body></html>`;
+
+      const partialState = extractAuthStateFromHtml(partialHtml);
+      const fullState = extractAuthStateFromHtml(fullHtml);
+
+      expect(partialState).toEqual(fullState);
+      expect(partialState).toEqual({
+        authenticated: true,
+        userId: 'partial-user-1',
+        allegroId: 98765,
+        csrfToken: 'csrf-abc',
+        hasUserToken: true,
+      });
+    });
+
+    it('handles empty HTML string safely in extractAuthStateFromHtml', () => {
+      expect(extractAuthStateFromHtml('')).toEqual({
+        authenticated: false,
+        csrfToken: undefined,
+        hasUserToken: false,
+      });
     });
   });
 });

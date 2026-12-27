@@ -2,6 +2,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import {
+  parseBoughtTransactionsHtml,
+  parseFollowedOffersHtml,
+  parseMyBiddingHtml,
+  parseSavedSearchesHtml,
+} from '../../src/parsers/account.parser.js';
 import { parseListingPageHtml } from '../../src/parsers/listing.parser.js';
 import { parseOfferPageHtml } from '../../src/parsers/offer.parser.js';
 
@@ -12,7 +18,7 @@ async function readFixture(name: string): Promise<string> {
   return fs.readFile(path.join(FIXTURES_DIR, name), 'utf-8');
 }
 
-describe('Milestone 3 — Cheerio SSR Parsers against Real Fixtures', () => {
+describe('Milestone 3 — node-html-parser SSR Parsers against Real Fixtures', () => {
   describe('parseListingPageHtml', () => {
     it('parses all 60 GPU auction cards, pages_count, endingAt, and bidder counts from oferty-gpus-auctions.html', async () => {
       const html = await readFixture('oferty-gpus-auctions.html');
@@ -176,6 +182,131 @@ describe('Milestone 3 — Cheerio SSR Parsers against Real Fixtures', () => {
       const parsedMissing = parseOfferPageHtml(missingBidderOfferHtml, 'allegrolokalnie.pl');
       expect(parsedMissing.details.url).toBe('https://allegrolokalnie.pl/oferta/no-bidder-text');
       expect(parsedMissing.details.bidding?.minimalNextBidCents).toBe(5100);
+    });
+  });
+
+  describe('node-html-parser Migration Regressions', () => {
+    it('decodes HTML-encoded JSON data-* attributes once without double-decoding &amp;quot;', () => {
+      const followedHtml = `<div data-followed-items="{&quot;offers&quot;:[{&quot;id&quot;:&quot;offer-1&quot;,&quot;title&quot;:&quot;Laptop &amp;quot;Pro&#39; 14&quot;,&quot;url&quot;:&quot;/oferta/laptop-pro-14&quot;,&quot;type&quot;:&quot;buy_now&quot;,&quot;prices&quot;:{&quot;price_cents&quot;:123400}}]}"></div>`;
+      const followed = parseFollowedOffersHtml(followedHtml, 'allegrolokalnie.pl');
+      expect(followed).toHaveLength(1);
+      expect(followed[0]?.listing?.title).toBe('Laptop &quot;Pro\' 14');
+
+      const listingHtml = `<div data-mlc-listing-navigation="{&quot;page&quot;:1,&quot;pages_count&quot;:2,&quot;has_next_page&quot;:true,&quot;has_previous_page&quot;:false,&quot;tooltip&quot;:&quot;Info &amp;quot;A&#39;&quot;}"></div>`;
+      const listing = parseListingPageHtml(listingHtml, 'allegrolokalnie.pl');
+      expect(listing.navigation?.tooltip).toBe('Info &quot;A\'');
+
+      const offerHtml = `<html><body><h1>Test</h1><div data-offer-analytics="{&quot;offerId&quot;:&quot;o-1&quot;,&quot;offer_type&quot;:&quot;buy_now&quot;,&quot;prices&quot;:{&quot;price_cents&quot;:5000}}" data-mlc-seller-details="{&quot;seller&quot;:{&quot;id&quot;:&quot;s-1&quot;,&quot;name&quot;:&quot;Jan &amp;quot;Kowalski&#39;&quot;}}"></div></body></html>`;
+      const offer = parseOfferPageHtml(offerHtml, 'allegrolokalnie.pl');
+      expect(offer.details.seller?.name).toBe('Jan &quot;Kowalski\'');
+    });
+
+    it('reads <script type="application/ld+json"> via rawText preserving &, quotes, and Unicode', () => {
+      const ldHtml = `
+        <html>
+          <head>
+            <script type="application/ld+json">
+              {
+                "@type": "ItemList",
+                "itemListElement": [
+                  {
+                    "item": {
+                      "url": "https://allegrolokalnie.pl/oferta/ld-json-test-1",
+                      "image": "https://cdn.example.com/img?w=600&h=400",
+                      "category": "RTV & AGD \\"Zażółć gęślą jaźń\\"",
+                      "offers": { "price": 123, "priceCurrency": "PLN" }
+                    }
+                  }
+                ]
+              }
+            </script>
+          </head>
+          <body>
+            <article class="mlc-itembox__container">
+              <a class="mlc-card" href="/oferta/ld-json-test-1">
+                <h3 class="mlc-itembox__title">Zażółć &amp; Test</h3>
+              </a>
+            </article>
+          </body>
+        </html>
+      `;
+      const parsed = parseListingPageHtml(ldHtml, 'allegrolokalnie.pl');
+      expect(parsed.listings).toHaveLength(1);
+      expect(parsed.listings[0]?.title).toBe('Zażółć & Test');
+      expect(parsed.listings[0]?.thumbnailUrl).toBe('https://cdn.example.com/img?w=600&h=400');
+      expect(parsed.listings[0]?.price.amount).toBe(123);
+    });
+
+    it('handles missing .closest() ancestors in buildSsrBiddingStatus without throwing', () => {
+      const noClosestHtml = `
+        <html>
+          <head><link rel="canonical" href="/oferta/no-closest-ancestors" /></head>
+          <body>
+            <h1>No Closest Auction</h1>
+            <div data-offer-analytics='{"offerId":"22222222-2222-4222-8222-222222222222","offer_type":"bidding","prices":{"price_cents":5000}}'></div>
+            <span class="ml-icon-asset--timer-line"></span>
+            <span class="ml-icon-asset--auction-line"></span>
+            <time datetime="2099-02-01T12:00:00Z"></time>
+          </body>
+        </html>
+      `;
+      const parsed = parseOfferPageHtml(noClosestHtml, 'allegrolokalnie.pl');
+      expect(parsed.details.bidding?.endDatetime).toBe('2099-02-01T12:00:00Z');
+      expect(parsed.details.bidding?.minimalNextBidCents).toBe(5100);
+      expect(parsed.details.bidding?.biddersCount).toBeUndefined();
+      expect(parsed.details.bidding?.bidsCount).toBeUndefined();
+    });
+
+    it('deduplicates fallback parents and checks A tag + /oferta/ href in parseMyBiddingHtml', () => {
+      const fallbackHtml = `
+        <div data-testid="my-offers-list">
+          <div class="wrapper-row">
+            <a href="/oferta/shared-parent-1"><h3>Shared Parent Item</h3></a>
+            <a href="/oferta/shared-parent-2">Duplicate link in same parent</a>
+            <span class="ml-offer-price">120 zł</span>
+          </div>
+          <div class="wrapper-row">
+            <a href="/oferta/second-parent-1"><h3>Second Parent Item</h3></a>
+            <span class="ml-offer-price">250 zł</span>
+            <span>Wygrywasz</span>
+          </div>
+        </div>
+      `;
+      const fallbackItems = parseMyBiddingHtml(fallbackHtml, 'allegrolokalnie.pl');
+      expect(fallbackItems).toHaveLength(2);
+      expect(fallbackItems[0]?.url).toBe('https://allegrolokalnie.pl/oferta/shared-parent-1');
+      expect(fallbackItems[0]?.pricePln).toBe(120);
+      expect(fallbackItems[1]?.url).toBe('https://allegrolokalnie.pl/oferta/second-parent-1');
+      expect(fallbackItems[1]?.status).toBe('winning');
+
+      const anchorRowHtml = `
+        <div data-testid="my-offers-list">
+          <a data-offer-id="offer-a1" href="/oferta/anchor-row-item">Anchor Row Item</a>
+          <a data-offer-id="ignored-non-oferta" href="/uzytkownik/someone">Not An Offer</a>
+        </div>
+      `;
+      const anchorItems = parseMyBiddingHtml(anchorRowHtml, 'allegrolokalnie.pl');
+      expect(anchorItems).toHaveLength(1);
+      expect(anchorItems[0]?.offerId).toBe('offer-a1');
+      expect(anchorItems[0]?.url).toBe('https://allegrolokalnie.pl/oferta/anchor-row-item');
+    });
+
+    it('returns empty results safely for empty HTML across all 6 document parsers', () => {
+      expect(parseListingPageHtml('', 'allegrolokalnie.pl')).toEqual({
+        listings: [],
+        totalCount: 0,
+      });
+
+      const emptyOffer = parseOfferPageHtml('', 'allegrolokalnie.pl');
+      expect(emptyOffer.details.id).toBe('');
+      expect(emptyOffer.details.title).toBe('');
+      expect(emptyOffer.details.photos).toEqual([]);
+      expect(emptyOffer.details.parameters).toEqual([]);
+
+      expect(parseFollowedOffersHtml('', 'allegrolokalnie.pl')).toEqual([]);
+      expect(parseSavedSearchesHtml('', 'allegrolokalnie.pl')).toEqual([]);
+      expect(parseMyBiddingHtml('', 'allegrolokalnie.pl')).toEqual([]);
+      expect(parseBoughtTransactionsHtml('', 'allegrolokalnie.pl')).toEqual([]);
     });
   });
 });

@@ -1,5 +1,5 @@
 /**
- * @fileoverview Cheerio-based Phoenix SSR HTML & React JSON island parsers for
+ * @fileoverview node-html-parser-based Phoenix SSR HTML & React JSON island parsers for
  * authenticated Allegro Lokalnie `/konto/*` pages:
  * - `/konto/oferty/obserwowane` (`data-followed-items.offers`)
  * - `/konto/wyszukiwania/obserwowane` (`data-followed-items.searches`)
@@ -7,7 +7,7 @@
  * - `/konto/oferty/kupione` (`data-my-account-bought.transactions`)
  */
 
-import * as cheerio from 'cheerio';
+import { parse, type HTMLElement } from 'node-html-parser';
 import { DEFAULT_DOMAIN, type LokalnieDomain } from '../config/domains.js';
 import type {
   RawBoughtTransactions,
@@ -61,8 +61,8 @@ export function parseFollowedOffersHtml<TDomain extends string = LokalnieDomain>
   html: string,
   domain: TDomain = DEFAULT_DOMAIN as TDomain
 ): NormalizedFavoriteItem<TDomain>[] {
-  const $ = cheerio.load(html);
-  const rawJson = $('[data-followed-items]').first().attr('data-followed-items');
+  const root = parse(html);
+  const rawJson = root.querySelector('[data-followed-items]')?.getAttribute('data-followed-items');
   const parsed = safeParseJson<RawFollowedItemsOffers>(rawJson);
   const offers = Array.isArray(parsed?.offers) ? parsed.offers : [];
 
@@ -152,8 +152,8 @@ export function parseSavedSearchesHtml(
   html: string,
   domain: LokalnieDomain = DEFAULT_DOMAIN
 ): NormalizedSavedSearch[] {
-  const $ = cheerio.load(html);
-  const rawJson = $('[data-followed-items]').first().attr('data-followed-items');
+  const root = parse(html);
+  const rawJson = root.querySelector('[data-followed-items]')?.getAttribute('data-followed-items');
   const parsed = safeParseJson<RawFollowedItemsSearches>(rawJson);
   const searches = Array.isArray(parsed?.searches) ? parsed.searches : [];
 
@@ -180,31 +180,47 @@ export function parseMyBiddingHtml<TDomain extends string = LokalnieDomain>(
   html: string,
   domain: TDomain = DEFAULT_DOMAIN as TDomain
 ): NormalizedMyBidItem<TDomain>[] {
-  const $ = cheerio.load(html);
-  const container = $('[data-testid="my-offers-list"], .mal-offers-listing__container').first();
-  if (container.length === 0 || container.find('.listing__body__empty-results').length > 0) {
+  const root = parse(html);
+  const container = root.querySelector(
+    '[data-testid="my-offers-list"], .mal-offers-listing__container'
+  );
+  if (!container || container.querySelector('.listing__body__empty-results') !== null) {
     return [];
   }
 
   const results: NormalizedMyBidItem<TDomain>[] = [];
   const seenUrls = new Set<string>();
 
-  const rows = container.find('article, [data-offer-id], .mal-offer-card, .mlc-itembox__container');
-  const candidates = rows.length > 0 ? rows : container.find('a[href*="/oferta/"]').parent();
+  const rows = container.querySelectorAll(
+    'article, [data-offer-id], .mal-offer-card, .mlc-itembox__container'
+  );
+  let candidates: HTMLElement[];
+  if (rows.length > 0) {
+    candidates = rows;
+  } else {
+    const parentSet = new Set<HTMLElement>();
+    for (const anchor of container.querySelectorAll('a[href*="/oferta/"]')) {
+      if (anchor.parentNode && anchor.parentNode.nodeType === 1) {
+        parentSet.add(anchor.parentNode as HTMLElement);
+      }
+    }
+    candidates = Array.from(parentSet);
+  }
 
-  candidates.each((index, el) => {
-    const $row = $(el);
-    const $link = $row.is('a[href*="/oferta/"]')
-      ? $row
-      : $row.find('a[href*="/oferta/"]').first();
-    const rawHref = $link.attr('href')?.trim();
-    if (!rawHref) {
-      return;
+  for (let index = 0; index < candidates.length; index++) {
+    const row = candidates[index]!;
+    const link =
+      row.tagName === 'A' && (row.getAttribute('href') ?? '').includes('/oferta/')
+        ? row
+        : row.querySelector('a[href*="/oferta/"]');
+    const rawHref = link?.getAttribute('href')?.trim();
+    if (!link || !rawHref) {
+      continue;
     }
 
     const fullUrl = new URL(rawHref, `https://${domain}`).toString();
     if (seenUrls.has(fullUrl)) {
-      return;
+      continue;
     }
     seenUrls.add(fullUrl);
 
@@ -216,21 +232,24 @@ export function parseMyBiddingHtml<TDomain extends string = LokalnieDomain>(
     }
 
     const offerId =
-      $row.attr('data-offer-id')?.trim() ||
-      $row.find('[data-card-analytics-click]').first().attr('data-card-analytics-click')?.trim() ||
+      row.getAttribute('data-offer-id')?.trim() ||
+      row
+        .querySelector('[data-card-analytics-click]')
+        ?.getAttribute('data-card-analytics-click')
+        ?.trim() ||
       slug ||
       `bid-${index + 1}`;
 
     const title =
-      cleanText($row.find('h2, h3, .mlc-itembox__title, [class*="title"]').first().text()) ||
-      cleanText($link.text()) ||
+      cleanText(row.querySelector('h2, h3, .mlc-itembox__title, [class*="title"]')?.text) ||
+      cleanText(link.text) ||
       slug ||
       offerId;
 
     const pricePln = parsePolishPricePln(
-      cleanText($row.find('.ml-offer-price, [class*="price"]').first().text())
+      cleanText(row.querySelector('.ml-offer-price, [class*="price"]')?.text)
     );
-    const rowTextLower = cleanText($row.text()).toLowerCase();
+    const rowTextLower = cleanText(row.text).toLowerCase();
 
     let status: NormalizedMyBidItem<TDomain>['status'] = 'active';
     if (rowTextLower.includes('wygrywasz') || rowTextLower.includes('najwyższa')) {
@@ -241,7 +260,7 @@ export function parseMyBiddingHtml<TDomain extends string = LokalnieDomain>(
       status = 'ended';
     }
 
-    const endingAt = $row.find('time[datetime]').first().attr('datetime')?.trim();
+    const endingAt = row.querySelector('time[datetime]')?.getAttribute('datetime')?.trim();
 
     results.push({
       platform: 'allegro_lokalnie',
@@ -254,7 +273,7 @@ export function parseMyBiddingHtml<TDomain extends string = LokalnieDomain>(
       currency: 'PLN',
       ...(endingAt ? { endingAt } : {}),
     });
-  });
+  }
 
   return results;
 }
@@ -266,8 +285,8 @@ export function parseBoughtTransactionsHtml<TDomain extends string = LokalnieDom
   html: string,
   domain: TDomain = DEFAULT_DOMAIN as TDomain
 ): NormalizedMyBidItem<TDomain>[] {
-  const $ = cheerio.load(html);
-  const rawJson = $('[data-my-account-bought]').first().attr('data-my-account-bought');
+  const root = parse(html);
+  const rawJson = root.querySelector('[data-my-account-bought]')?.getAttribute('data-my-account-bought');
   const parsed = safeParseJson<RawBoughtTransactions>(rawJson);
   const transactions = Array.isArray(parsed?.transactions) ? parsed.transactions : [];
 

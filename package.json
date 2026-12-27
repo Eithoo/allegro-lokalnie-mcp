@@ -1,8 +1,8 @@
 {
   "name": "allegro-lokalnie-mcp",
   "mcpName": "io.github.Eithoo/allegro-lokalnie-mcp",
-  "version": "0.2.0",
-  "description": "Ultra-lightweight, zero-browser Model Context Protocol (MCP) server and TypeScript library for Allegro Lokalnie using HTTP/2 TLS fingerprint impersonation and cheerio SSR parsing",
+  "version": "0.2.1",
+  "description": "Ultra-lightweight, zero-browser Model Context Protocol (MCP) server and TypeScript library for Allegro Lokalnie using HTTP/2 TLS fingerprint impersonation and node-html-parser SSR parsing",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -46,7 +46,7 @@
     "marketplace",
     "auctions",
     "got-scraping",
-    "cheerio",
+    "node-html-parser",
     "lightweight"
   ],
   "author": "Eithoo",
@@ -64,13 +64,9 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.23.0",
-    "cheerio": "^1.0.0",
     "got-scraping": "^4.1.1",
+    "node-html-parser": "^9.0.23",
     "zod": "^4.6.7"
-  },
-  "overrides": {
-    "css-what": "^8.1.0",
-    "parse5": "^8.1.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

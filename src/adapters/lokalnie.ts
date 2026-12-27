@@ -3,7 +3,7 @@
  * seller listings, similar offers, autocomplete suggestions, and bounded image downloads.
  */
 
-import * as cheerio from 'cheerio';
+import { parse } from 'node-html-parser';
 import type { AuthManager } from '../auth/manager.js';
 import { resolveCategoryPath } from '../config/categories.js';
 import { DEFAULT_DOMAIN, DEFAULT_PAGE_SIZE, type LokalnieDomain } from '../config/domains.js';
@@ -106,8 +106,10 @@ function extractCsrfFromHtml(html: string): string | undefined {
   if (reversedMatch?.[1]) {
     return reversedMatch[1].trim();
   }
-  const $ = cheerio.load(html);
-  const content = $('meta[name="csrf-token"]').attr('content')?.trim();
+  const content = parse(html)
+    .querySelector('meta[name="csrf-token"]')
+    ?.getAttribute('content')
+    ?.trim();
   return content || undefined;
 }
 

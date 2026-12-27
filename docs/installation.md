@@ -3,7 +3,7 @@
 ## Requirements
 
 - **Node.js `>= 24.0.0`** (uses native ESM and modern TypeScript build output).
-- Zero browser runtime required (`got-scraping` + `cheerio`).
+- Zero browser runtime required (`got-scraping` + `node-html-parser`).
 
 ## Official MCP Registry (One-Click Install)
 
