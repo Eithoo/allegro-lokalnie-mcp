@@ -8,7 +8,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import * as cheerio from 'cheerio';
+import { parse } from 'node-html-parser';
 import {
   DEFAULT_DOMAIN,
   SUPPORTED_DOMAINS,
@@ -99,13 +99,14 @@ export interface ExtractedHtmlAuthState {
 }
 
 /**
- * Extracts `data-config.current_user` and `<meta name="csrf-token">` using `cheerio`.
+ * Extracts `data-config.current_user` and `<meta name="csrf-token">` using `node-html-parser`.
  * Strictly distinguishes anonymous `current_user: {}` from authenticated sessions with non-empty `id`.
  */
 export function extractAuthStateFromHtml(html: string): ExtractedHtmlAuthState {
-  const $ = cheerio.load(html);
-  const csrfToken = $('meta[name="csrf-token"]').attr('content')?.trim() || undefined;
-  const rawConfig = $('html').attr('data-config');
+  const root = parse(html);
+  const csrfToken =
+    root.querySelector('meta[name="csrf-token"]')?.getAttribute('content')?.trim() || undefined;
+  const rawConfig = root.querySelector('html')?.getAttribute('data-config');
 
   if (!rawConfig) {
     return {
@@ -117,25 +118,29 @@ export function extractAuthStateFromHtml(html: string): ExtractedHtmlAuthState {
 
   let parsed: RawDataConfig | undefined;
   try {
-    parsed = JSON.parse(decodeHtmlEntities(rawConfig)) as RawDataConfig;
+    parsed = JSON.parse(rawConfig) as RawDataConfig;
   } catch {
-    return {
-      authenticated: false,
-      csrfToken,
-      hasUserToken: false,
-    };
+    try {
+      parsed = JSON.parse(decodeHtmlEntities(rawConfig)) as RawDataConfig;
+    } catch {
+      return {
+        authenticated: false,
+        csrfToken,
+        hasUserToken: false,
+      };
+    }
   }
 
   const userId =
-    typeof parsed.current_user?.id === 'string' && parsed.current_user.id.trim().length > 0
+    typeof parsed?.current_user?.id === 'string' && parsed.current_user.id.trim().length > 0
       ? parsed.current_user.id.trim()
       : undefined;
   const allegroId =
-    typeof parsed.current_user?.allegro_id === 'number'
+    typeof parsed?.current_user?.allegro_id === 'number'
       ? parsed.current_user.allegro_id
       : undefined;
   const hasUserToken =
-    typeof parsed.user_token === 'string' && parsed.user_token.trim().length > 0;
+    typeof parsed?.user_token === 'string' && parsed.user_token.trim().length > 0;
 
   return {
     authenticated: Boolean(userId),

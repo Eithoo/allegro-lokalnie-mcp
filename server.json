@@ -3,7 +3,7 @@
   "name": "io.github.Eithoo/allegro-lokalnie-mcp",
   "title": "Allegro Lokalnie MCP",
   "description": "Zero-browser MCP server for Allegro Lokalnie (search, listings, seller profiles, auctions).",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "websiteUrl": "https://github.com/Eithoo/allegro-lokalnie-mcp#readme",
   "repository": {
     "url": "https://github.com/Eithoo/allegro-lokalnie-mcp",
@@ -14,7 +14,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "allegro-lokalnie-mcp",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "transport": {
         "type": "stdio"
       },
@@ -59,7 +59,7 @@
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/eithoo/allegro-lokalnie-mcp:0.2.0",
+      "identifier": "ghcr.io/eithoo/allegro-lokalnie-mcp:0.2.1",
       "transport": {
         "type": "stdio"
       },

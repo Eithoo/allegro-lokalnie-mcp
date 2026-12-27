@@ -9,7 +9,7 @@
 [![Docker Alpine](https://img.shields.io/badge/GHCR-Alpine%20~55MB%20pull-blue.svg)](https://github.com/Eithoo/allegro-lokalnie-mcp/pkgs/container/allegro-lokalnie-mcp)
 
 > **Ultra-lightweight, zero-browser Model Context Protocol (MCP) server and TypeScript library for Allegro Lokalnie (`allegrolokalnie.pl`).**  
-> Built with HTTP/2 Chrome TLS fingerprint impersonation (`got-scraping`), strict `cheerio` DOM/JSON-island parsing, zero-auth public search & auction discovery, watchlist management, and 6-layer guarded bidding.  
+> Built with HTTP/2 Chrome TLS fingerprint impersonation (`got-scraping`), strict `node-html-parser` DOM/JSON-island parsing, zero-auth public search & auction discovery, watchlist management, and 6-layer guarded bidding.  
 > Companion marketplace MCP alongside [`olx-mcp-light`](https://github.com/Eithoo/olx-mcp-light) — sharing normalized schemas, `basic`/`full` modes, and multi-MCP programmatic composability.
 
 ---
@@ -18,7 +18,7 @@
 
 Driving Playwright or Puppeteer against marketplace portals eats 300–600+ MB of RAM, pulls >1 GB of Chromium binaries, and stalls simple queries behind multi-second browser hydration.
 
-**`allegro-lokalnie-mcp`** runs cleanly on native Node.js (`>=24.0.0`) with zero browser dependencies. It combines TLS-impersonated HTTP/2 requests (`got-scraping`), a persistent `CookieJar`, `cheerio` Phoenix SSR/React-island extractors, internal REST endpoints, and `/mobile_api` GraphQL operations:
+**`allegro-lokalnie-mcp`** runs cleanly on native Node.js (`>=24.0.0`) with zero browser dependencies. It combines TLS-impersonated HTTP/2 requests (`got-scraping`), a persistent `CookieJar`, `node-html-parser` Phoenix SSR/React-island extractors, internal REST endpoints, and `/mobile_api` GraphQL operations:
 
 | Metric / Capability | Headless Browser Automation | `allegro-lokalnie-mcp` |
 | :--- | :--- | :--- |
@@ -235,7 +235,7 @@ See [docs/installation.md](docs/installation.md) for defaults, webhook/refresh s
 
 - **Installation, Docker & Daemon Config:** [docs/installation.md](docs/installation.md)
 - **Security Policy & Bidding Guardrails:** [docs/SECURITY.md](docs/SECURITY.md)
-- **Test Infrastructure (`15` suites / `136` tests):** [docs/test-infrastructure.md](docs/test-infrastructure.md)
+- **Test Infrastructure (`15` suites / `144` tests):** [docs/test-infrastructure.md](docs/test-infrastructure.md)
 - **Contributing Guidelines:** [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)
 - **Companion OLX Marketplace MCP:** [`olx-mcp-light`](https://github.com/Eithoo/olx-mcp-light)
 

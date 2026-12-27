@@ -1,10 +1,9 @@
 /**
- * @fileoverview Cheerio-based Phoenix SSR HTML parser for Allegro Lokalnie
+ * @fileoverview node-html-parser-based Phoenix SSR HTML parser for Allegro Lokalnie
  * search and user listing pages (`/oferty/...`, `/uzytkownik/<handle>`).
  */
 
-import * as cheerio from 'cheerio';
-import type { Element } from 'domhandler';
+import { parse, type HTMLElement } from 'node-html-parser';
 import { DEFAULT_DOMAIN, type LokalnieDomain } from '../config/domains.js';
 import type { RawListingNavigation } from '../types/api.js';
 import type {
@@ -42,12 +41,14 @@ interface LdItemMetadata {
   currency?: string;
 }
 
-function extractNavigation($: cheerio.CheerioAPI): RawListingNavigation | undefined {
+function extractNavigation(root: HTMLElement): RawListingNavigation | undefined {
   const topNav = safeParseJson<Partial<RawListingNavigation>>(
-    $('[data-mlc-listing-navigation]').first().attr('data-mlc-listing-navigation')
+    root.querySelector('[data-mlc-listing-navigation]')?.getAttribute('data-mlc-listing-navigation')
   );
   const bottomNav = safeParseJson<Partial<RawListingNavigation>>(
-    $('[data-mlc-listing-bottom-pagination]').first().attr('data-mlc-listing-bottom-pagination')
+    root
+      .querySelector('[data-mlc-listing-bottom-pagination]')
+      ?.getAttribute('data-mlc-listing-bottom-pagination')
   );
 
   if (!topNav && !bottomNav) {
@@ -62,12 +63,14 @@ function extractNavigation($: cheerio.CheerioAPI): RawListingNavigation | undefi
   if (pagesCount === undefined) {
     // Bottom pagination links often expose the highest `?page=N` or active page fallback.
     let maxPage = page;
-    $('[data-testid="pagination"] a, .ml-pagination a, [class*="pagination"] a').each((_, el) => {
-      const textNum = Number.parseInt(cleanText($(el).text()), 10);
+    for (const el of root.querySelectorAll(
+      '[data-testid="pagination"] a, .ml-pagination a, [class*="pagination"] a'
+    )) {
+      const textNum = Number.parseInt(cleanText(el.text), 10);
       if (Number.isInteger(textNum) && textNum > maxPage) {
         maxPage = textNum;
       }
-      const href = $(el).attr('href');
+      const href = el.getAttribute('href');
       if (href) {
         const m = href.match(/[?&]page=(\d+)/);
         if (m?.[1]) {
@@ -77,7 +80,7 @@ function extractNavigation($: cheerio.CheerioAPI): RawListingNavigation | undefi
           }
         }
       }
-    });
+    }
     pagesCount = hasNext ? Math.max(maxPage, page + 1) : Math.max(maxPage, page);
   }
 
@@ -92,12 +95,12 @@ function extractNavigation($: cheerio.CheerioAPI): RawListingNavigation | undefi
   };
 }
 
-function extractLdItemMap($: cheerio.CheerioAPI, domain: string): Map<string, LdItemMetadata> {
+function extractLdItemMap(root: HTMLElement, domain: string): Map<string, LdItemMetadata> {
   const bySlug = new Map<string, LdItemMetadata>();
-  $('script[type="application/ld+json"]').each((_, el) => {
-    const parsed = safeParseJson<Record<string, unknown>>($(el).text());
+  for (const el of root.querySelectorAll('script[type="application/ld+json"]')) {
+    const parsed = safeParseJson<Record<string, unknown>>(el.rawText);
     if (!parsed || parsed['@type'] !== 'ItemList' || !Array.isArray(parsed.itemListElement)) {
-      return;
+      continue;
     }
 
     for (const entry of parsed.itemListElement) {
@@ -149,20 +152,19 @@ function extractLdItemMap($: cheerio.CheerioAPI, domain: string): Map<string, Ld
         // Ignore malformed LD+JSON entry
       }
     }
-  });
+  }
   return bySlug;
 }
 
-function extractTotalCount($: cheerio.CheerioAPI, fallbackCount: number): number {
-  const countNumText = cleanText($('.mlc-listing__offer-count__number').first().text()).replace(
-    /\s+/g,
-    ''
-  );
+function extractTotalCount(root: HTMLElement, fallbackCount: number): number {
+  const countNumText = cleanText(
+    root.querySelector('.mlc-listing__offer-count__number')?.text
+  ).replace(/\s+/g, '');
   if (/^\d+$/.test(countNumText)) {
     return Number.parseInt(countNumText, 10);
   }
 
-  const fullCountText = cleanText($('.mlc-listing__offer-count').first().text());
+  const fullCountText = cleanText(root.querySelector('.mlc-listing__offer-count')?.text);
   const match = fullCountText.match(/([\d\s]+)\s+ogłosze/i);
   if (match?.[1]) {
     const digits = match[1].replace(/\s+/g, '');
@@ -174,19 +176,19 @@ function extractTotalCount($: cheerio.CheerioAPI, fallbackCount: number): number
   return fallbackCount;
 }
 
-function resolveCardOfferType($card: cheerio.Cheerio<Element>): OfferType | undefined {
-  const typeEl = $card.find('.mlc-itembox__offer-type').first();
-  if (typeEl.hasClass('mlc-itembox__offer-type--bidding')) {
+function resolveCardOfferType(card: HTMLElement): OfferType | undefined {
+  const typeEl = card.querySelector('.mlc-itembox__offer-type');
+  if (typeEl?.classList.contains('mlc-itembox__offer-type--bidding')) {
     return 'bidding';
   }
-  if (typeEl.hasClass('mlc-itembox__offer-type--buy_now')) {
+  if (typeEl?.classList.contains('mlc-itembox__offer-type--buy_now')) {
     return 'buy_now';
   }
-  if (typeEl.hasClass('mlc-itembox__offer-type--classified')) {
+  if (typeEl?.classList.contains('mlc-itembox__offer-type--classified')) {
     return 'classified';
   }
 
-  const normalized = cleanText(typeEl.text()).toLowerCase();
+  const normalized = cleanText(typeEl?.text).toLowerCase();
   if (normalized.includes('licytacj')) {
     return 'bidding';
   }
@@ -197,28 +199,21 @@ function resolveCardOfferType($card: cheerio.Cheerio<Element>): OfferType | unde
     return 'classified';
   }
 
-  if ($card.find('[data-mlc-itembox-bidding-remaining-time]').length > 0) {
+  if (card.querySelector('[data-mlc-itembox-bidding-remaining-time]') !== null) {
     return 'bidding';
   }
   return undefined;
 }
 
-function resolveCardCondition(
-  $: cheerio.CheerioAPI,
-  $card: cheerio.Cheerio<Element>
-): ItemCondition | undefined {
-  let detected: ItemCondition | undefined;
-  $card.find('.mlc-itembox__params__param').each((_, el) => {
-    if (detected !== undefined) {
-      return;
-    }
-    const text = cleanText($(el).text());
+function resolveCardCondition(card: HTMLElement): ItemCondition | undefined {
+  for (const el of card.querySelectorAll('.mlc-itembox__params__param')) {
+    const text = cleanText(el.text);
     const match = text.match(/^Stan:\s*(.+)$/i);
     if (match?.[1]) {
-      detected = normalizeItemCondition(match[1]);
+      return normalizeItemCondition(match[1]);
     }
-  });
-  return detected;
+  }
+  return undefined;
 }
 
 /**
@@ -229,21 +224,21 @@ export function parseListingPageHtml<TDomain extends string = LokalnieDomain>(
   html: string,
   domain: TDomain = DEFAULT_DOMAIN as TDomain
 ): ParsedListingPage<TDomain> {
-  const $ = cheerio.load(html);
-  const navigation = extractNavigation($);
-  const ldMap = extractLdItemMap($, domain);
-  const headingTitle = cleanText($('h1').first().text()) || undefined;
+  const root = parse(html);
+  const navigation = extractNavigation(root);
+  const ldMap = extractLdItemMap(root, domain);
+  const headingTitle = cleanText(root.querySelector('h1')?.text) || undefined;
 
-  const cards = $('article.mlc-itembox__container');
+  const cards = root.querySelectorAll('article.mlc-itembox__container');
   const listings: NormalizedListingSummary<TDomain>[] = [];
   const origin = `https://${domain}`;
 
-  cards.each((index, el) => {
-    const $card = $(el);
-    const $link = $card.find('a.mlc-card[href]').first();
-    const rawHref = $link.attr('href')?.trim();
-    if (!rawHref) {
-      return;
+  for (let index = 0; index < cards.length; index++) {
+    const card = cards[index]!;
+    const link = card.querySelector('a.mlc-card[href]');
+    const rawHref = link?.getAttribute('href')?.trim();
+    if (!link || !rawHref) {
+      continue;
     }
 
     let canonicalUrl: string;
@@ -255,27 +250,27 @@ export function parseListingPageHtml<TDomain extends string = LokalnieDomain>(
         resolved.protocol !== 'https:' ||
         (!host.endsWith('allegrolokalnie.pl') && !host.endsWith('allegro.pl'))
       ) {
-        return;
+        continue;
       }
       canonicalUrl = `${resolved.origin}${resolved.pathname}`;
       const ofertaMatch = resolved.pathname.match(/^\/oferta\/([^/?#]+)/i);
       slug = ofertaMatch?.[1] || resolved.pathname.replace(/^\/+|\/+$/g, '') || undefined;
     } catch {
-      return;
+      continue;
     }
 
     const followData = safeParseJson<{ offerId?: string }>(
-      $card.find('[data-mlc-follow-button-controller]').first().attr('data-mlc-follow-button-controller')
+      card.querySelector('[data-mlc-follow-button-controller]')?.getAttribute('data-mlc-follow-button-controller')
     );
     const sponsorData = safeParseJson<{ offerId?: string }>(
-      $card.find('[data-mlc-sponsor-modal-button]').first().attr('data-mlc-sponsor-modal-button')
+      card.querySelector('[data-mlc-sponsor-modal-button]')?.getAttribute('data-mlc-sponsor-modal-button')
     );
     const experimentData = safeParseJson<{ lokalnie_offer_id?: string | null }>(
-      $link.attr('data-experiment-analytics')
+      link.getAttribute('data-experiment-analytics')
     );
 
     const id =
-      $link.attr('data-card-analytics-click')?.trim() ||
+      link.getAttribute('data-card-analytics-click')?.trim() ||
       followData?.offerId?.trim() ||
       sponsorData?.offerId?.trim() ||
       experimentData?.lokalnie_offer_id?.trim() ||
@@ -284,26 +279,26 @@ export function parseListingPageHtml<TDomain extends string = LokalnieDomain>(
 
     const ldMeta = slug ? ldMap.get(slug) : undefined;
     const rawTitle =
-      cleanText($card.find('.mlc-itembox__title').first().text()) ||
-      cleanText($card.find('.mlc-itembox__image img').first().attr('alt'));
+      cleanText(card.querySelector('.mlc-itembox__title')?.text) ||
+      cleanText(card.querySelector('.mlc-itembox__image img')?.getAttribute('alt'));
     if (!rawTitle) {
-      return;
+      continue;
     }
 
-    const isSponsoredSlot = $card.find('.mlc-itembox__promoted-button').length > 0;
+    const isSponsoredSlot = card.querySelector('.mlc-itembox__promoted-button') !== null;
     const isPromoted =
-      isSponsoredSlot || $card.find('.mlc-itembox__title--promoting').length > 0;
+      isSponsoredSlot || card.querySelector('.mlc-itembox__title--promoting') !== null;
 
-    const offerType = resolveCardOfferType($card);
-    const rawPriceText = cleanText($card.find('.mlc-itembox__price .ml-offer-price').first().text());
+    const offerType = resolveCardOfferType(card);
+    const rawPriceText = cleanText(card.querySelector('.mlc-itembox__price .ml-offer-price')?.text);
     let priceAmount = parsePolishPricePln(rawPriceText);
     if (priceAmount === null && ldMeta?.price !== undefined) {
       priceAmount = ldMeta.price;
     }
     const previousAmount = parsePolishPricePln(
-      cleanText($card.find('[data-testid="old-price-listing"]').first().text())
+      cleanText(card.querySelector('[data-testid="old-price-listing"]')?.text)
     );
-    const negotiable = $card.find('.ml-negotiation-etiquette').length > 0;
+    const negotiable = card.querySelector('.ml-negotiation-etiquette') !== null;
 
     const price: NormalizedPrice = {
       amount: priceAmount,
@@ -315,22 +310,22 @@ export function parseListingPageHtml<TDomain extends string = LokalnieDomain>(
       exchange: false,
     };
 
-    const locationText = cleanText($card.find('.mlc-itembox__location').first().text());
-    const smartEligible = $card.find('.mlc-smart-icon').length > 0;
+    const locationText = cleanText(card.querySelector('.mlc-itembox__location')?.text);
+    const smartEligible = card.querySelector('.mlc-smart-icon') !== null;
     const deliveryAvailable =
       smartEligible || offerType === 'buy_now' || offerType === 'bidding';
 
     let isBusiness = false;
-    $card.find('.ml-badges__badge').each((_, badgeEl) => {
-      const badgeText = cleanText($(badgeEl).text()).toLowerCase();
+    for (const badgeEl of card.querySelectorAll('.ml-badges__badge')) {
+      const badgeText = cleanText(badgeEl.text).toLowerCase();
       if (badgeText.includes('firma') || badgeText.includes('przedsiębiorc')) {
         isBusiness = true;
       }
-    });
+    }
 
-    const imgSrc = $card.find('.mlc-itembox__image img').first().attr('src')?.trim();
+    const imgSrc = card.querySelector('.mlc-itembox__image img')?.getAttribute('src')?.trim();
     const thumbnailUrl = imgSrc || ldMeta?.imageUrl;
-    const condition = resolveCardCondition($, $card);
+    const condition = resolveCardCondition(card);
 
     let endingAt: string | undefined;
     let endingInSeconds: number | undefined;
@@ -339,16 +334,20 @@ export function parseListingPageHtml<TDomain extends string = LokalnieDomain>(
 
     if (offerType === 'bidding') {
       const timerData = safeParseJson<{ endingAt?: string }>(
-        $card
-          .find('[data-mlc-itembox-bidding-remaining-time]')
-          .first()
-          .attr('data-mlc-itembox-bidding-remaining-time')
+        card
+          .querySelector('[data-mlc-itembox-bidding-remaining-time]')
+          ?.getAttribute('data-mlc-itembox-bidding-remaining-time')
       );
       if (timerData?.endingAt) {
         endingAt = timerData.endingAt;
         endingInSeconds = computeAuctionTiming(timerData.endingAt).remainingSeconds;
       }
-      const biddingPropsText = cleanText($card.find('.mlc-itembox__bidding-props').text());
+      const biddingPropsText = cleanText(
+        card
+          .querySelectorAll('.mlc-itembox__bidding-props')
+          .map((el) => el.text)
+          .join('')
+      );
       const counts = parsePolishBidderCounts(biddingPropsText);
       biddersCount = counts.biddersCount;
       bidsCount = counts.bidsCount;
@@ -383,11 +382,11 @@ export function parseListingPageHtml<TDomain extends string = LokalnieDomain>(
     };
 
     listings.push(summary);
-  });
+  }
 
   return {
     listings,
-    totalCount: extractTotalCount($, listings.length),
+    totalCount: extractTotalCount(root, listings.length),
     ...(navigation ? { navigation } : {}),
     ...(headingTitle ? { title: headingTitle } : {}),
   };

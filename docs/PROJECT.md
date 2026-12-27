@@ -2,7 +2,7 @@
 
 **Status:** Milestones 0–9 Complete — Verified & Ready for GitHub Release  
 **Benchmark Reference:** [`olx-mcp-light`](https://github.com/Eithoo/olx-mcp-light)  
-**Target Runtime:** Node.js `>=24.0.0`, ESM TypeScript, zero-browser (`got-scraping` + `cheerio`)
+**Target Runtime:** Node.js `>=24.0.0`, ESM TypeScript, zero-browser (`got-scraping` + `node-html-parser`)
 
 ---
 
@@ -17,7 +17,7 @@
    - Every tool is registered via `server.registerTool(name, { title, description, inputSchema, annotations }, handler)` (never deprecated `server.tool()`), with explicit MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and `toolPrefix` support (`normalizeToolPrefix`).
    - Messaging tools (`list_messages`, `read_thread`, `send_message`) are explicitly deferred to **Phase 2**.
 2. **Parsers, Adapters & Services Layer (`src/parsers/`, `src/adapters/`, `src/features/`)**:
-   - `cheerio` DOM parsers (`listing.parser.ts`, `offer.parser.ts`, `account.parser.ts`) strictly isolated from HTTP transport and verified against PII-sanitized real HTML fixtures in `tests/fixtures/`.
+   - `node-html-parser` DOM parsers (`listing.parser.ts`, `offer.parser.ts`, `account.parser.ts`) strictly isolated from HTTP transport and verified against PII-sanitized real HTML fixtures in `tests/fixtures/`.
    - `LokalnieAdapter` (`src/adapters/lokalnie.ts`) translating domain queries into `/oferty`, `/oferta/{slug}`, `/uzytkownik/{username}`, `POST /api/additionaldata/offers`, `GET /api/similar_offers`, and `POST /mobile_api` GraphQL.
    - `AuctionsService` (`src/features/auctions.ts`) for searchless ending-auction sweeps, dual-path bidding status (anonymous SSR fallback + authenticated JSON upgrade), 6-guardrail `place_bid` (`minimalOverbidCents = 100`), and `/konto/oferty/licytuje` tracking.
    - `FavoritesService` (`src/features/favorites.ts`) for observed offers and saved searches via `/konto/*` SSR + `/mobile_api` GraphQL (+ REST fallback).
@@ -53,7 +53,7 @@
 
 - **Model Tiering (Right Model for the Job):** Reserve stronger reasoning models for architecture, milestone planning, tricky design trade-offs, and final review gates. Delegate routine implementation, exploration, fixture capture, and test authoring to faster/higher-limit models in subagents.
 - **Heavy Subagent & Post-Change Verification Rule:** Lean heavily on subagents across every task, and **always run an independent verification/audit subagent after every meaningful change** (not only at milestone end), following the `/teamwork` **Explorer -> Architect -> Implementer -> Auditor/Challenger -> Reviewer** loop.
-- **Golden Paths Over Shortcuts:** Use `cheerio` DOM parsing against real sanitized HTML fixtures (never brittle regex HTML scrapers), `server.registerTool()` with annotations, zero runtime `var` declarations (enforced via TypeScript AST tests), and deterministic offline test suites (`HttpRequester` mocks + `InMemoryTransport`).
+- **Golden Paths Over Shortcuts:** Use `node-html-parser` DOM parsing against real sanitized HTML fixtures (never brittle regex HTML scrapers), `server.registerTool()` with annotations, zero runtime `var` declarations (enforced via TypeScript AST tests), and deterministic offline test suites (`HttpRequester` mocks + `InMemoryTransport`).
 - **Safe Write-Testing Rule:** Never send unsolicited test messages or real bids to random sellers. Initial auth probes are strictly read-only; any live write test (e.g., favorite toggle or dry-run/user-approved bid) must be proposed first and executed only after explicit user confirmation.
 - **Git & GitHub Timing:** Do **not** run `git init` until the user confirms readiness (when the basic working MCP is ready). Once initialized, isolate features/fixes on topic branches with PRs, bundle docs with their PR, and pass all CI & reviewer gates before merging.
 
@@ -69,7 +69,7 @@
 | 4 | **Auth Tool Surface** | Exact 4-tool OLX parity (`login_start`, `login_complete`, `get_auth_status`, `logout`), accepting `_ui_key`, `Cookie`, `cURL`, or callback URL + `LOKALNIE_SESSION_COOKIE` env var (no `set_session` tool). |
 | 5 | **`place_bid` Guardrails** | 6-layer defense-in-depth: `dry_run: true` default, `LOKALNIE_ALLOW_LIVE_BIDDING=true` env switch, `LOKALNIE_MAX_BID_PLN` global ceiling, required `max_price_limit_pln` + integer grosze (`<= 2` decimals), `skip_if_winning: true` default, optional `idempotency_key`. |
 | 6 | **Hosting & Cloud VPS Readiness** | Home Linux server (residential IP) + optional `LOKALNIE_PROXY_URL` + WAF cooldown in v1; `ProxyResolver` / `SessionRefreshProvider` interfaces ready for post-v1 Cloud VPS proxy rotation & cookie refresh. |
-| 7 | **HTML Parsing** | `cheerio` CSS selector DOM parser backed by sanitized real HTML fixtures in `tests/fixtures/`. |
+| 7 | **HTML Parsing** | `node-html-parser` CSS selector DOM parser backed by sanitized real HTML fixtures in `tests/fixtures/`. |
 | 8 | **v1 Tool Scope** | All **20 HTTP/SSR/GraphQL tools** (1 diagnostics, 6 search/browse, 4 auth, 5 favorites/saved-searches, 4 auctions/bidding). |
 | 9 | **Search Filters & Sort Alignment** | Default `source="lokalnie"`, support OLX `new \| used \| damaged` + Allegro `very_good`, and (since live `<select name="sort">` confirmed no native ending-soon sort exists) probe undocumented `sort=startingTime-asc` / narrow-category 60-item sweeps in M0 for `discover_ending_auctions`. |
 
@@ -85,7 +85,7 @@
 | 3 | Formatters, Currency & Cache | Word-boundary `foldDiacritics` keyword filtering, integer grosze math, Polish bidder plurals, `currency.ts`, `LruCache` (`>=` 0ms expiry), `logger.ts` | M1 |
 | 4 | Resilient HTTP & CookieJar | `got-scraping` client, `maxSockets: 2` pooling + `destroy()`, jittered queue, GET-only retries, `5 MiB` cap, SSRF/DNS guard, WAF circuit breaker, VPS seams | M2 |
 | 5 | 4-Tool Auth & Session Store | `AuthStorage` (`0o600`/`0o700`), `LOKALNIE_SESSION_COOKIE` precedence, `login_start`/`login_complete`/`get_auth_status`/`logout`, `current_user.id` check | M2 |
-| 6 | `cheerio` SSR Parsers | Isolated DOM/JSON-island parsers for `/oferty` (60/page, `snake_case` nav), `/oferta/{slug}`, `/uzytkownik/{username}`, and `/konto/*` | M3 |
+| 6 | `node-html-parser` SSR Parsers | Isolated DOM/JSON-island parsers for `/oferty` (60/page, `snake_case` nav), `/oferta/{slug}`, `/uzytkownik/{username}`, and `/konto/*` | M3 |
 | 7 | Search & Browse Adapter + 6 Tools | `LokalnieAdapter` + `search_listings_basic`, `search_listings`, `get_listing_details`, `get_seller_listings`, `get_similar_listings`, `suggest_locations_and_categories` | M3 |
 | 8 | Auctions & Guarded Bidding (4 Tools) | `AuctionsService` + `discover_ending_auctions`, dual-path `get_bidding_status`, 6-guardrail `place_bid`, `list_my_bids` | M4 |
 | 9 | Favorites & Saved Searches (5 Tools) | `FavoritesService` + `list_favorites`, `add_favorite`, `remove_favorite`, `list_saved_searches`, `remove_saved_search` | M5 |
@@ -276,7 +276,7 @@ allegro-lokalnie-mcp/
 │   ├── types/                    <-- domain.ts (<TDomain>), api.ts
 │   ├── http/                     <-- client.ts, errors.ts, cookie-jar.ts
 │   ├── auth/                     <-- storage.ts, manager.ts
-│   ├── parsers/                  <-- cheerio parsers (listing, offer, account)
+│   ├── parsers/                  <-- node-html-parser parsers (listing, offer, account)
 │   ├── adapters/                 <-- base.ts, lokalnie.ts
 │   ├── features/                 <-- auctions.ts, favorites.ts
 │   ├── tools/                    <-- response.ts, search, auctions, auth, favorites, health

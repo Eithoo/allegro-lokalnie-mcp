@@ -12,7 +12,7 @@ Repository guidelines for AI coding agents. Architecture and project specificati
 
 - **Model tiering:** Reserve stronger reasoning models for architecture, milestone planning, tricky design trade-offs, and final review gates; delegate routine implementation, exploration, fixture capture, and test authoring to faster/higher-limit subagent models.
 - **Continuous verification:** Always run an independent verification/audit subagent after every meaningful change (following the Explorer -> Architect -> Implementer -> Auditor/Challenger -> Reviewer loop).
-- **Golden paths over shortcuts:** Parse Phoenix SSR HTML using `cheerio` against PII-sanitized real HTML fixtures in `tests/fixtures/` — never brittle regex HTML scrapers.
+- **Golden paths over shortcuts:** Parse Phoenix SSR HTML using `node-html-parser` against PII-sanitized real HTML fixtures in `tests/fixtures/` — never brittle regex HTML scrapers.
 - **Safe write-testing rule:** Never send unsolicited test messages or live bids to random sellers. Any live write test must be proposed first and executed only after explicit user approval.
 
 ## Coding & Verification Standards
