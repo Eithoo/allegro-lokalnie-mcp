@@ -30,6 +30,7 @@ import {
   computeMinimalNextBidCents,
   filterListingKeywords,
   groszeToPln,
+  parseListingIdOrUrl,
   plnToGrosze,
 } from '../utils/formatters.js';
 import { logger } from '../utils/logger.js';
@@ -294,6 +295,33 @@ export class AuctionsService {
     domain: LokalnieDomain,
     allowSsrFallbackOnAuthFailure: boolean
   ): Promise<NormalizedBiddingStatus<LokalnieDomain>> {
+    const hintDomain = parseListingIdOrUrl(listingIdOrUrl).detectedDomain ?? domain;
+    let preHydrationAuthFailed = false;
+    if (
+      !allowSsrFallbackOnAuthFailure ||
+      (await this.authManager.isAuthenticatedHint(hintDomain))
+    ) {
+      try {
+        // Hydrate CookieJar & verified userId cleanly on cold start (env or stored session)
+        await this.authManager.ensureAuthenticatedSession(hintDomain);
+      } catch (error) {
+        if (!allowSsrFallbackOnAuthFailure || error instanceof LokalnieWafError) {
+          throw error;
+        }
+        const isAuthFailure =
+          error instanceof LokalnieAuthError ||
+          (error instanceof LokalnieApiError &&
+            (error.statusCode === 401 || error.statusCode === 403));
+        if (!isAuthFailure) {
+          throw error;
+        }
+        logger.warn(
+          `Pre-hydration auth check failed for ${hintDomain}; falling back to anonymous SSR state.`
+        );
+        preHydrationAuthFailed = true;
+      }
+    }
+
     const { domain: effectiveDomain, parsed } = await this.adapter.fetchAndParseOfferPage(
       listingIdOrUrl,
       domain
@@ -311,8 +339,9 @@ export class AuctionsService {
     const nowMs = this.now();
 
     if (
-      !allowSsrFallbackOnAuthFailure ||
-      (await this.authManager.isAuthenticatedHint(effectiveDomain))
+      !preHydrationAuthFailed &&
+      (!allowSsrFallbackOnAuthFailure ||
+        (await this.authManager.isAuthenticatedHint(effectiveDomain)))
     ) {
       try {
         // Hydrate CookieJar & verified userId cleanly on cold start (env or stored session)
@@ -452,7 +481,16 @@ export class AuctionsService {
       }
     }
 
-    const executePromise = this.executePlaceBid(params, domain, dryRun, rawIdemKey, requestFlightKey);
+    const flightRef: { promise?: Promise<PlaceBidResult<LokalnieDomain>> } = {};
+    const executePromise = this.executePlaceBid(
+      params,
+      domain,
+      dryRun,
+      rawIdemKey,
+      requestFlightKey,
+      flightRef
+    );
+    flightRef.promise = executePromise;
     if (requestFlightKey) {
       this.inFlightBids.set(requestFlightKey, executePromise);
     }
@@ -470,7 +508,8 @@ export class AuctionsService {
     domain: LokalnieDomain,
     dryRun: boolean,
     rawIdemKey: string | undefined,
-    requestFlightKey: string | undefined
+    requestFlightKey: string | undefined,
+    flightRef: { promise?: Promise<PlaceBidResult<LokalnieDomain>> }
   ): Promise<PlaceBidResult<LokalnieDomain>> {
     const skipIfWinning = params.skipIfWinning ?? true;
 
@@ -505,45 +544,131 @@ export class AuctionsService {
       { allowRetryOnAuthFailure: true }
     );
 
-    const offerIdemKey = rawIdemKey && !dryRun
-      ? `live:${domain}:${biddingStatus.offerId}:${rawIdemKey}`
-      : undefined;
+    const offerIdemKey =
+      rawIdemKey && !dryRun ? `live:${domain}:${biddingStatus.offerId}:${rawIdemKey}` : undefined;
+    let registeredCanonicalKey: string | undefined;
     if (offerIdemKey) {
       const existing = this.bidIdempotencyCache.get(offerIdemKey);
       if (existing) {
         return { ...existing, deduplicated: true };
       }
+      if (offerIdemKey !== requestFlightKey) {
+        const canonicalInFlight = this.inFlightBids.get(offerIdemKey);
+        if (canonicalInFlight) {
+          const res = await canonicalInFlight;
+          return { ...res, deduplicated: true };
+        }
+        this.inFlightBids.set(offerIdemKey, flightRef.promise!);
+        registeredCanonicalKey = offerIdemKey;
+      }
     }
 
-    if (biddingStatus.sellerId && authState.userId && biddingStatus.sellerId === authState.userId) {
-      throw new LokalnieError('Cannot place a bid on your own auction listing.', 'INVALID_PARAMETERS');
-    }
-    if (biddingStatus.isEnded) {
-      throw new LokalnieError(
-        `Auction ${biddingStatus.offerId} has already ended.`,
-        'AUCTION_ENDED'
-      );
-    }
-    if (!biddingStatus.isAvailable) {
-      throw new LokalnieError(
-        `Auction ${biddingStatus.offerId} is no longer available for bidding.`,
-        'AUCTION_UNAVAILABLE'
-      );
-    }
+    try {
+      if (biddingStatus.sellerId && authState.userId && biddingStatus.sellerId === authState.userId) {
+        throw new LokalnieError('Cannot place a bid on your own auction listing.', 'INVALID_PARAMETERS');
+      }
+      if (biddingStatus.isEnded) {
+        throw new LokalnieError(
+          `Auction ${biddingStatus.offerId} has already ended.`,
+          'AUCTION_ENDED'
+        );
+      }
+      if (!biddingStatus.isAvailable) {
+        throw new LokalnieError(
+          `Auction ${biddingStatus.offerId} is no longer available for bidding.`,
+          'AUCTION_UNAVAILABLE'
+        );
+      }
 
-    // Compute intended bid amount BEFORE skip_if_winning? Wait: if already winning, skip cleanly!
-    const bidAmountCents = explicitBidCents ?? biddingStatus.minimalNextBidCents;
-    const bidAmountPln = groszeToPln(bidAmountCents);
+      // Compute intended bid amount BEFORE skip_if_winning? Wait: if already winning, skip cleanly!
+      const bidAmountCents = explicitBidCents ?? biddingStatus.minimalNextBidCents;
+      const bidAmountPln = groszeToPln(bidAmountCents);
 
-    // 4. Skip if user is already highest bidder
-    if (skipIfWinning && biddingStatus.isWinning === true) {
-      return {
+      // 4. Skip if user is already highest bidder
+      if (skipIfWinning && biddingStatus.isWinning === true) {
+        return {
+          platform: 'allegro_lokalnie',
+          domain,
+          offerId: biddingStatus.offerId,
+          dryRun,
+          placed: false,
+          skippedReason: 'already_winning',
+          bidAmountCents,
+          bidAmountPln,
+          maxPriceLimitCents: maxLimitCents,
+          currentPriceCents: biddingStatus.currentPriceCents,
+          minimalNextBidCents: biddingStatus.minimalNextBidCents,
+          biddingStatus,
+        };
+      }
+
+      // 5. Minimal increment + explicit limit + global ceiling checks
+      if (bidAmountCents < biddingStatus.minimalNextBidCents) {
+        throw new LokalnieError(
+          `Bid amount ${bidAmountPln} PLN (${bidAmountCents} grosze) is below minimum valid next bid ${biddingStatus.minimalNextBidPln} PLN (${biddingStatus.minimalNextBidCents} grosze).`,
+          'BID_TOO_LOW'
+        );
+      }
+
+      if (bidAmountCents > maxLimitCents) {
+        throw new LokalnieError(
+          `Computed/requested bid ${bidAmountPln} PLN exceeds caller max_price_limit_pln (${params.maxPriceLimitPln} PLN).`,
+          'BID_EXCEEDS_LIMIT'
+        );
+      }
+
+      if (serverCeilingCents !== undefined && bidAmountCents > serverCeilingCents) {
+        throw new LokalnieError(
+          `Bid ${bidAmountPln} PLN exceeds server LOKALNIE_MAX_BID_PLN safety ceiling (${groszeToPln(serverCeilingCents)} PLN).`,
+          'BID_EXCEEDS_SERVER_CEILING'
+        );
+      }
+
+      // 6. Dual dry-run + LOKALNIE_ALLOW_LIVE_BIDDING server policy gates
+      if (dryRun) {
+        return {
+          platform: 'allegro_lokalnie',
+          domain,
+          offerId: biddingStatus.offerId,
+          dryRun: true,
+          placed: false,
+          skippedReason: 'dry_run',
+          bidAmountCents,
+          bidAmountPln,
+          maxPriceLimitCents: maxLimitCents,
+          currentPriceCents: biddingStatus.currentPriceCents,
+          minimalNextBidCents: biddingStatus.minimalNextBidCents,
+          biddingStatus,
+        };
+      }
+
+      if (process.env.LOKALNIE_ALLOW_LIVE_BIDDING?.trim().toLowerCase() !== 'true') {
+        throw new LokalnieError(
+          'Live bidding is disabled by server configuration. Set LOKALNIE_ALLOW_LIVE_BIDDING=true to permit live PUT /api/offers/biddings/{id} calls.',
+          'LIVE_BIDDING_DISABLED'
+        );
+      }
+
+      await this.httpClient.requestJson<unknown>({
+        url: `https://${domain}/api/offers/biddings/${biddingStatus.offerId}`,
+        method: 'PUT',
+        domain,
+        json: { price_cents: bidAmountCents },
+        maxRetries: 0,
+        followRedirect: false,
+        manualRedirects: false,
+        headers: {
+          'X-CSRF-Token': csrfToken,
+          Accept: 'application/json',
+        },
+      });
+
+      const result: PlaceBidResult<LokalnieDomain> = {
         platform: 'allegro_lokalnie',
         domain,
         offerId: biddingStatus.offerId,
-        dryRun,
-        placed: false,
-        skippedReason: 'already_winning',
+        dryRun: false,
+        placed: true,
         bidAmountCents,
         bidAmountPln,
         maxPriceLimitCents: maxLimitCents,
@@ -551,91 +676,20 @@ export class AuctionsService {
         minimalNextBidCents: biddingStatus.minimalNextBidCents,
         biddingStatus,
       };
+
+      if (offerIdemKey) {
+        this.bidIdempotencyCache.set(offerIdemKey, result);
+      }
+      if (requestFlightKey && requestFlightKey !== offerIdemKey) {
+        this.bidIdempotencyCache.set(requestFlightKey, result);
+      }
+
+      return result;
+    } finally {
+      if (registeredCanonicalKey) {
+        this.inFlightBids.delete(registeredCanonicalKey);
+      }
     }
-
-    // 5. Minimal increment + explicit limit + global ceiling checks
-    if (bidAmountCents < biddingStatus.minimalNextBidCents) {
-      throw new LokalnieError(
-        `Bid amount ${bidAmountPln} PLN (${bidAmountCents} grosze) is below minimum valid next bid ${biddingStatus.minimalNextBidPln} PLN (${biddingStatus.minimalNextBidCents} grosze).`,
-        'BID_TOO_LOW'
-      );
-    }
-
-    if (bidAmountCents > maxLimitCents) {
-      throw new LokalnieError(
-        `Computed/requested bid ${bidAmountPln} PLN exceeds caller max_price_limit_pln (${params.maxPriceLimitPln} PLN).`,
-        'BID_EXCEEDS_LIMIT'
-      );
-    }
-
-    if (serverCeilingCents !== undefined && bidAmountCents > serverCeilingCents) {
-      throw new LokalnieError(
-        `Bid ${bidAmountPln} PLN exceeds server LOKALNIE_MAX_BID_PLN safety ceiling (${groszeToPln(serverCeilingCents)} PLN).`,
-        'BID_EXCEEDS_SERVER_CEILING'
-      );
-    }
-
-    // 6. Dual dry-run + LOKALNIE_ALLOW_LIVE_BIDDING server policy gates
-    if (dryRun) {
-      return {
-        platform: 'allegro_lokalnie',
-        domain,
-        offerId: biddingStatus.offerId,
-        dryRun: true,
-        placed: false,
-        skippedReason: 'dry_run',
-        bidAmountCents,
-        bidAmountPln,
-        maxPriceLimitCents: maxLimitCents,
-        currentPriceCents: biddingStatus.currentPriceCents,
-        minimalNextBidCents: biddingStatus.minimalNextBidCents,
-        biddingStatus,
-      };
-    }
-
-    if (process.env.LOKALNIE_ALLOW_LIVE_BIDDING?.trim().toLowerCase() !== 'true') {
-      throw new LokalnieError(
-        'Live bidding is disabled by server configuration. Set LOKALNIE_ALLOW_LIVE_BIDDING=true to permit live PUT /api/offers/biddings/{id} calls.',
-        'LIVE_BIDDING_DISABLED'
-      );
-    }
-
-    await this.httpClient.requestJson<unknown>({
-      url: `https://${domain}/api/offers/biddings/${biddingStatus.offerId}`,
-      method: 'PUT',
-      domain,
-      json: { price_cents: bidAmountCents },
-      maxRetries: 0,
-      followRedirect: false,
-      manualRedirects: false,
-      headers: {
-        'X-CSRF-Token': csrfToken,
-        Accept: 'application/json',
-      },
-    });
-
-    const result: PlaceBidResult<LokalnieDomain> = {
-      platform: 'allegro_lokalnie',
-      domain,
-      offerId: biddingStatus.offerId,
-      dryRun: false,
-      placed: true,
-      bidAmountCents,
-      bidAmountPln,
-      maxPriceLimitCents: maxLimitCents,
-      currentPriceCents: biddingStatus.currentPriceCents,
-      minimalNextBidCents: biddingStatus.minimalNextBidCents,
-      biddingStatus,
-    };
-
-    if (offerIdemKey) {
-      this.bidIdempotencyCache.set(offerIdemKey, result);
-    }
-    if (requestFlightKey && requestFlightKey !== offerIdemKey) {
-      this.bidIdempotencyCache.set(requestFlightKey, result);
-    }
-
-    return result;
   }
 
   /**

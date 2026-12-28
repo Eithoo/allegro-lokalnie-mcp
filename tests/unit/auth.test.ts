@@ -8,8 +8,9 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { extractAuthStateFromHtml, AuthManager } from '../../src/auth/manager.js';
 import { AuthStorage } from '../../src/auth/storage.js';
+import { LokalnieAdapter } from '../../src/adapters/lokalnie.js';
 import { LokalnieHttpClient, type HttpRequester } from '../../src/http/client.js';
-import { LokalnieAuthError } from '../../src/http/errors.js';
+import { LokalnieAuthError, LokalnieWafError } from '../../src/http/errors.js';
 import { registerAuthTools } from '../../src/tools/auth.tools.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -357,6 +358,376 @@ describe('Milestone 2 — AuthStorage, AuthManager & 4 Auth Tools', () => {
         csrfToken: undefined,
         hasUserToken: false,
       });
+    });
+  });
+
+  describe('Auth, WAF Propagation & CSRF Cache Resilience', () => {
+    it('propagates LokalnieWafError from getAuthStatus(domain, true) without wiping verifiedUserIds or csrfTokens', async () => {
+      const authedHtml = await fs.readFile(path.join(FIXTURES_DIR, 'konto-obserwowane.html'), 'utf-8');
+      const wafResponse = {
+        statusCode: 429,
+        headers: {},
+        body: '<html><iframe src="https://geo.captcha-delivery.com/allegrocaptcha"></iframe></html>',
+      };
+
+      // 1. Stored session branch
+      const storedReq = vi
+        .fn<HttpRequester>()
+        .mockResolvedValueOnce({ statusCode: 200, headers: {}, body: authedHtml })
+        .mockResolvedValueOnce(wafResponse);
+      const storedHttp = createClient(storedReq, { maxRetries: 0 });
+      const storedStorage = new AuthStorage(authPath);
+      const storedManager = new AuthManager(storedHttp, storedStorage);
+
+      await storedManager.completeLogin('_ui_key=SFMyNTY.waf_stored_key', 'allegrolokalnie.pl');
+      const genBeforeStored = storedManager.getSessionGeneration('allegrolokalnie.pl');
+      expect(storedManager.getCachedCsrfToken('allegrolokalnie.pl')).toBe('REDACTED_CSRF_TOKEN');
+
+      await expect(storedManager.getAuthStatus('allegrolokalnie.pl', true)).rejects.toThrow(
+        LokalnieWafError
+      );
+      expect(storedManager.getSessionGeneration('allegrolokalnie.pl')).toBe(genBeforeStored);
+      expect(storedManager.getCachedCsrfToken('allegrolokalnie.pl')).toBe('REDACTED_CSRF_TOKEN');
+
+      // verify verifiedUserIds was NOT wiped (withAuthRetry / ensureAuthenticatedSession preserves userId)
+      const storedStatus = await storedManager.getAuthStatus('allegrolokalnie.pl', false);
+      expect(storedStatus).toMatchObject({
+        authenticated: true,
+        source: 'stored',
+        userId: '00000000-0000-0000-0000-000000000001',
+        hasCsrfToken: true,
+      });
+      expect(
+        (storedManager as unknown as { verifiedUserIds: Map<string, string> }).verifiedUserIds.get(
+          'allegrolokalnie.pl'
+        )
+      ).toBe('00000000-0000-0000-0000-000000000001');
+
+      // 2. Env session branch
+      process.env.LOKALNIE_SESSION_COOKIE = '_ui_key=SFMyNTY.waf_env_key; wdctx=v5';
+      const envReq = vi
+        .fn<HttpRequester>()
+        .mockResolvedValueOnce({ statusCode: 200, headers: {}, body: authedHtml })
+        .mockResolvedValueOnce(wafResponse);
+      const envHttp = createClient(envReq, { maxRetries: 0 });
+      const envManager = new AuthManager(envHttp, new AuthStorage(path.join(tempDir, 'env-waf.json')));
+
+      const envInitial = await envManager.getAuthStatus('allegrolokalnie.pl', true);
+      expect(envInitial.authenticated).toBe(true);
+      const genBeforeEnv = envManager.getSessionGeneration('allegrolokalnie.pl');
+
+      await expect(envManager.getAuthStatus('allegrolokalnie.pl', true)).rejects.toThrow(
+        LokalnieWafError
+      );
+      expect(envManager.getSessionGeneration('allegrolokalnie.pl')).toBe(genBeforeEnv);
+      expect(envManager.getCachedCsrfToken('allegrolokalnie.pl')).toBe('REDACTED_CSRF_TOKEN');
+
+      const envAfterWaf = await envManager.getAuthStatus('allegrolokalnie.pl', false);
+      expect(envAfterWaf).toMatchObject({
+        authenticated: true,
+        source: 'env',
+        userId: '00000000-0000-0000-0000-000000000001',
+        hasCsrfToken: true,
+      });
+    });
+
+    it('preserves session on transient 5xx/network errors in getAuthStatus(domain, true) and gates env status on envMatchesVerified', async () => {
+      const authedHtml = await fs.readFile(path.join(FIXTURES_DIR, 'konto-obserwowane.html'), 'utf-8');
+
+      // 1. Stored session preserves state on 503 and ECONNRESET
+      const storedReq = vi
+        .fn<HttpRequester>()
+        .mockResolvedValueOnce({ statusCode: 200, headers: {}, body: authedHtml })
+        .mockResolvedValueOnce({ statusCode: 503, headers: {}, body: 'Service Unavailable' })
+        .mockRejectedValueOnce(Object.assign(new Error('socket reset'), { code: 'ECONNRESET' }));
+      const storedHttp = createClient(storedReq, { maxRetries: 0 });
+      const storedManager = new AuthManager(storedHttp, new AuthStorage(authPath));
+
+      await storedManager.completeLogin('_ui_key=SFMyNTY.stored_5xx_key', 'allegrolokalnie.pl');
+      const genBefore = storedManager.getSessionGeneration('allegrolokalnie.pl');
+
+      for (const _attempt of [1, 2]) {
+        const res = await storedManager.getAuthStatus('allegrolokalnie.pl', true);
+        expect(res).toMatchObject({
+          domain: 'allegrolokalnie.pl',
+          authenticated: true,
+          source: 'stored',
+          isExpired: false,
+          userId: '00000000-0000-0000-0000-000000000001',
+          hasCsrfToken: true,
+          remoteVerified: false,
+        });
+        expect(storedManager.getSessionGeneration('allegrolokalnie.pl')).toBe(genBefore);
+        expect(storedManager.getCachedCsrfToken('allegrolokalnie.pl')).toBe('REDACTED_CSRF_TOKEN');
+      }
+
+      // 2. Env session: preserves verified state on 503 when env cookie matches,
+      //    but NEVER leaks prior userId/hasCsrfToken when LOKALNIE_SESSION_COOKIE changed before 503
+      process.env.LOKALNIE_SESSION_COOKIE = '_ui_key=env_session_A; wdctx=wA';
+      const envReq = vi
+        .fn<HttpRequester>()
+        .mockResolvedValueOnce({ statusCode: 200, headers: {}, body: authedHtml })
+        .mockResolvedValueOnce({ statusCode: 503, headers: {}, body: 'Service Unavailable' })
+        .mockResolvedValueOnce({ statusCode: 503, headers: {}, body: 'Service Unavailable' })
+        .mockRejectedValueOnce(Object.assign(new Error('network down'), { code: 'ETIMEDOUT' }));
+      const envHttp = createClient(envReq, { maxRetries: 0 });
+      const envManager = new AuthManager(envHttp, new AuthStorage(path.join(tempDir, 'env-5xx.json')));
+
+      const verifiedEnv = await envManager.getAuthStatus('allegrolokalnie.pl', true);
+      expect(verifiedEnv).toMatchObject({
+        authenticated: true,
+        source: 'env',
+        userId: '00000000-0000-0000-0000-000000000001',
+        hasCsrfToken: true,
+        remoteVerified: true,
+      });
+
+      // Same env cookie + 503 -> envMatchesVerified is true
+      const sameEnv503 = await envManager.getAuthStatus('allegrolokalnie.pl', true);
+      expect(sameEnv503).toMatchObject({
+        authenticated: true,
+        source: 'env',
+        isExpired: false,
+        userId: '00000000-0000-0000-0000-000000000001',
+        hasCsrfToken: true,
+        remoteVerified: false,
+      });
+
+      // Update LOKALNIE_SESSION_COOKIE before 503 & ETIMEDOUT -> must NOT leak prior userId/hasCsrfToken
+      process.env.LOKALNIE_SESSION_COOKIE = '_ui_key=env_session_B; wdctx=wB';
+      for (const _errKind of ['503', 'ETIMEDOUT']) {
+        const changedEnvErr = await envManager.getAuthStatus('allegrolokalnie.pl', true);
+        expect(changedEnvErr).toMatchObject({
+          authenticated: false,
+          source: 'env',
+          isExpired: false,
+          hasCsrfToken: false,
+          cookieNames: ['_ui_key', 'wdctx'],
+          remoteVerified: false,
+        });
+        expect(changedEnvErr.userId).toBeUndefined();
+      }
+    });
+
+    it('restores prior jar cookies & userAgent on failed verifyRemote and uses replaceDomainCookies=true on env & stored branches', async () => {
+      const authedHtml = await fs.readFile(path.join(FIXTURES_DIR, 'konto-obserwowane.html'), 'utf-8');
+      const seenVerificationRequests: Array<{ cookie?: string; ua?: string }> = [];
+
+      // 1. Stored branch
+      const storedStorage = new AuthStorage(authPath);
+      await storedStorage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'stored_ui_key', wdctx: 'stored_wdctx' },
+        userId: '00000000-0000-0000-0000-000000000001',
+        userAgent: 'Stored-UA/2.0',
+        obtainedAt: Date.now() - 10_000,
+        expiresAt: Date.now() + 600_000,
+      });
+
+      const storedReq = vi
+        .fn<HttpRequester>()
+        .mockImplementationOnce(async (opts) => {
+          const headers = (opts.headers ?? {}) as Record<string, string>;
+          seenVerificationRequests.push({ cookie: headers.Cookie, ua: headers['User-Agent'] });
+          return { statusCode: 401, headers: {}, body: 'Unauthorized' };
+        })
+        .mockImplementationOnce(async (opts) => {
+          const headers = (opts.headers ?? {}) as Record<string, string>;
+          seenVerificationRequests.push({ cookie: headers.Cookie, ua: headers['User-Agent'] });
+          return { statusCode: 200, headers: {}, body: authedHtml };
+        });
+
+      const storedHttp = createClient(storedReq, { maxRetries: 0 });
+      await storedHttp.getCookieJar().setCookies('allegrolokalnie.pl', {
+        _ui_key: 'prior_key',
+        stale_extra: 'must_be_cleared_during_verify',
+        _cmuid: 'prior_cmuid',
+      });
+      storedHttp.getCookieJar().setUserAgent('allegrolokalnie.pl', 'Prior-UA/1.0');
+
+      const storedManager = new AuthManager(storedHttp, storedStorage);
+      const storedFailStatus = await storedManager.getAuthStatus('allegrolokalnie.pl', true);
+      expect(storedFailStatus.authenticated).toBe(false);
+      expect(seenVerificationRequests[0]?.cookie).toBe(
+        '_ui_key=stored_ui_key; wdctx=stored_wdctx'
+      );
+      expect(seenVerificationRequests[0]?.ua).toBe('Stored-UA/2.0');
+      // Prior jar cookies & UA restored after failure
+      expect(await storedHttp.getCookieJar().getCookiesSnapshot('allegrolokalnie.pl')).toEqual({
+        _ui_key: 'prior_key',
+        stale_extra: 'must_be_cleared_during_verify',
+        _cmuid: 'prior_cmuid',
+      });
+      expect(storedHttp.getCookieJar().getUserAgent('allegrolokalnie.pl')).toBe('Prior-UA/1.0');
+
+      // On success, replaceDomainCookies=true leaves only stored cookies (no stale_extra)
+      const storedOkStatus = await storedManager.getAuthStatus('allegrolokalnie.pl', true);
+      expect(storedOkStatus.authenticated).toBe(true);
+      expect(await storedHttp.getCookieJar().getCookiesSnapshot('allegrolokalnie.pl')).toEqual({
+        _ui_key: 'stored_ui_key',
+        wdctx: 'stored_wdctx',
+      });
+      expect(storedHttp.getCookieJar().getUserAgent('allegrolokalnie.pl')).toBe('Stored-UA/2.0');
+
+      // 2. Env branch (with curl User-Agent + without User-Agent)
+      seenVerificationRequests.length = 0;
+      const envReq = vi
+        .fn<HttpRequester>()
+        .mockImplementationOnce(async (opts) => {
+          const headers = (opts.headers ?? {}) as Record<string, string>;
+          seenVerificationRequests.push({ cookie: headers.Cookie, ua: headers['User-Agent'] });
+          return { statusCode: 503, headers: {}, body: 'Unavailable' };
+        })
+        .mockImplementationOnce(async (opts) => {
+          const headers = (opts.headers ?? {}) as Record<string, string>;
+          seenVerificationRequests.push({ cookie: headers.Cookie, ua: headers['User-Agent'] });
+          return { statusCode: 200, headers: {}, body: authedHtml };
+        });
+
+      const envHttp = createClient(envReq, { maxRetries: 0 });
+      await envHttp.getCookieJar().setCookies('allegrolokalnie.pl', {
+        _ui_key: 'prior_env_key',
+        stale_env_extra: 'stale_val',
+      });
+      envHttp.getCookieJar().setUserAgent('allegrolokalnie.pl', 'Prior-Env-UA/1.0');
+
+      process.env.LOKALNIE_SESSION_COOKIE = `curl 'https://allegrolokalnie.pl/' -H 'user-agent: Env-Curl-UA/3.0' -H 'cookie: _ui_key=env_key_1; wdctx=env_w1'`;
+      const envManager = new AuthManager(envHttp, new AuthStorage(path.join(tempDir, 'env-jar.json')));
+
+      const envFailStatus = await envManager.getAuthStatus('allegrolokalnie.pl', true);
+      expect(envFailStatus.remoteVerified).toBe(false);
+      expect(seenVerificationRequests[0]?.cookie).toBe('_ui_key=env_key_1; wdctx=env_w1');
+      expect(seenVerificationRequests[0]?.ua).toBe('Env-Curl-UA/3.0');
+      expect(await envHttp.getCookieJar().getCookiesSnapshot('allegrolokalnie.pl')).toEqual({
+        _ui_key: 'prior_env_key',
+        stale_env_extra: 'stale_val',
+      });
+      expect(envHttp.getCookieJar().getUserAgent('allegrolokalnie.pl')).toBe('Prior-Env-UA/1.0');
+
+      const envOkStatus = await envManager.getAuthStatus('allegrolokalnie.pl', true);
+      expect(envOkStatus.authenticated).toBe(true);
+      expect(await envHttp.getCookieJar().getCookiesSnapshot('allegrolokalnie.pl')).toEqual({
+        _ui_key: 'env_key_1',
+        wdctx: 'env_w1',
+      });
+      expect(envHttp.getCookieJar().getUserAgent('allegrolokalnie.pl')).toBe('Env-Curl-UA/3.0');
+    });
+
+    it('never falls back to auth.json when LOKALNIE_SESSION_COOKIE is invalid or lacks _ui_key', async () => {
+      const storage = new AuthStorage(authPath);
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.valid_stored_key', wdctx: 'stored_w' },
+        csrfToken: 'stored_csrf',
+        userId: 'stored-user-uuid',
+        obtainedAt: Date.now() - 5_000,
+        expiresAt: Date.now() + 600_000,
+      });
+
+      const req = vi.fn<HttpRequester>();
+      const http = createClient(req, { maxRetries: 0 });
+      const manager = new AuthManager(http, storage);
+
+      const badEnvInputs = [
+        'wdctx=only_wdctx; _cmuid=only_cmuid',
+        'curl https://allegrolokalnie.pl/',
+      ];
+
+      for (const badEnv of badEnvInputs) {
+        process.env.LOKALNIE_SESSION_COOKIE = badEnv;
+
+        expect(await manager.isAuthenticatedHint('allegrolokalnie.pl')).toBe(false);
+
+        for (const verifyRemote of [false, true]) {
+          const status = await manager.getAuthStatus('allegrolokalnie.pl', verifyRemote);
+          expect(status.authenticated).toBe(false);
+          expect(status.source).toBe('env');
+          expect(status.hasCsrfToken).toBe(false);
+          expect(status.userId).toBeUndefined();
+        }
+
+        await expect(manager.ensureAuthenticatedSession('allegrolokalnie.pl')).rejects.toThrow(
+          LokalnieAuthError
+        );
+      }
+
+      expect(req).not.toHaveBeenCalled();
+    });
+
+    it('invalidates LokalnieAdapter anonCsrfCache across login, _ui_key rotation, and logout', async () => {
+      const authedHtmlWithCsrf = await fs.readFile(
+        path.join(FIXTURES_DIR, 'konto-obserwowane.html'),
+        'utf-8'
+      );
+      const authedHtmlWithoutCsrf = authedHtmlWithCsrf.replace(
+        /<meta\s+name=["']csrf-token["'][^>]*>/i,
+        ''
+      );
+
+      let ofertyPhase = 'anon-1';
+      const sentCsrfTokens: Array<string | undefined> = [];
+
+      const req = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+        const url = String(opts.url);
+        if (url.includes('/konto/oferty/obserwowane')) {
+          return {
+            statusCode: 200,
+            headers: {},
+            body: authedHtmlWithoutCsrf,
+          };
+        }
+        if (url.endsWith('/oferty')) {
+          return {
+            statusCode: 200,
+            headers: {},
+            body: `<html data-config='{"current_user":{}}'><head><meta name="csrf-token" content="csrf-${ofertyPhase}"></head></html>`,
+          };
+        }
+        if (url.includes('/api/additionaldata/offers')) {
+          const headers = (opts.headers ?? {}) as Record<string, string>;
+          sentCsrfTokens.push(headers['X-CSRF-Token']);
+          const bodyJson = JSON.parse(String(opts.body ?? '{}')) as { offer_ids?: string[] };
+          return {
+            statusCode: 200,
+            headers: {},
+            body: JSON.stringify([{ id: bodyJson.offer_ids?.[0], item_id: 'test-offer-slug' }]),
+          };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      const http = createClient(req, { maxRetries: 0 });
+      const storage = new AuthStorage(authPath);
+      const manager = new AuthManager(http, storage);
+      const adapter = new LokalnieAdapter({ httpClient: http, authManager: manager });
+
+      // 1. Anonymous cache hit
+      await adapter.resolveOfferUrl('11111111-1111-4111-8111-111111111111', 'allegrolokalnie.pl');
+      await adapter.resolveOfferUrl('22222222-2222-4222-8222-222222222222', 'allegrolokalnie.pl');
+      expect(sentCsrfTokens).toEqual(['csrf-anon-1', 'csrf-anon-1']);
+
+      // 2. _ui_key cookie fingerprint change without AuthManager generation bump invalidates cache
+      ofertyPhase = 'anon-rotated';
+      await http.getCookieJar().setCookies('allegrolokalnie.pl', { _ui_key: 'anon_ui_key_v2' });
+      await adapter.resolveOfferUrl('33333333-3333-4333-8333-333333333333', 'allegrolokalnie.pl');
+      expect(sentCsrfTokens[2]).toBe('csrf-anon-rotated');
+
+      // 3. Login bumps sessionGeneration & sets new _ui_key (even without csrf-token in konto HTML)
+      ofertyPhase = 'authed-fallback';
+      await manager.completeLogin('_ui_key=SFMyNTY.authed_session_1', 'allegrolokalnie.pl');
+      await adapter.resolveOfferUrl('44444444-4444-4444-8444-444444444444', 'allegrolokalnie.pl');
+      expect(sentCsrfTokens[3]).toBe('csrf-authed-fallback');
+
+      // 4. Logout clears jar & bumps sessionGeneration -> must NOT reuse pre-login 'csrf-anon-1'
+      ofertyPhase = 'post-logout';
+      await manager.logout('allegrolokalnie.pl');
+      await adapter.resolveOfferUrl('55555555-5555-4555-8555-555555555555', 'allegrolokalnie.pl');
+      expect(sentCsrfTokens[4]).toBe('csrf-post-logout');
+
+      // Cache remains bounded to at most 1 entry per domain
+      const internalCache = (adapter as unknown as { anonCsrfCache: Map<string, string> })
+        .anonCsrfCache;
+      expect(internalCache.size).toBe(1);
     });
   });
 });

@@ -94,6 +94,34 @@ describe('Milestone 6 — Diagnostics, Server Factory & Strict CLI', () => {
     });
   });
 
+  it('reports { authenticated: false, source: "env" } on malformed or _ui_key-less LOKALNIE_SESSION_COOKIE without falling back to auth.json', async () => {
+    tempDir = await fs.mkdtemp(path.join(ROOT_DIR, '.tmp-health-env-precedence-'));
+    const storage = new AuthStorage(path.join(tempDir, 'auth.json'));
+    const now = Date.now();
+    await storage.saveSession({
+      domain: 'allegrolokalnie.pl',
+      cookies: { _ui_key: 'SFMyNTY.valid-stored.tok' },
+      userId: 'stored-user-123',
+      obtainedAt: now - 1_000,
+      verifiedAt: now - 1_000,
+      expiresAt: now + 600_000,
+    });
+
+    for (const badEnvCookie of [
+      'malformed cookie with spaces',
+      'curl https://allegrolokalnie.pl',
+      ';;;',
+      'wdctx=only-aux-cookie; _cmuid=abc123',
+    ]) {
+      process.env.LOKALNIE_SESSION_COOKIE = badEnvCookie;
+      const report = await performHealthCheck({ authStorage: storage });
+      expect(report.authStatus['allegrolokalnie.pl']).toEqual({
+        authenticated: false,
+        source: 'env',
+      });
+    }
+  });
+
   it('masks proxy credentials in performHealthCheck and detects WAF/probe degradation', async () => {
     tempDir = await fs.mkdtemp(path.join(ROOT_DIR, '.tmp-health-'));
     const storage = new AuthStorage(path.join(tempDir, 'auth.json'));

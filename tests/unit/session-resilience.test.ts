@@ -1765,4 +1765,568 @@ describe('Session Resilience — Passive Write-Back, mtime Reload, Single-Flight
       }
     });
   });
+
+  describe('8. Corrupt Storage Backup, CSRF Rotation Persistence & CookieJar Anti-Poisoning', () => {
+    it('logs warning without secrets on SyntaxError, backs up to .corrupt.<ts> (0o600) before save(), and resets pendingCorruptBackup on null/[] JSON', async () => {
+      process.env.LOKALNIE_LOG_LEVEL = 'warn';
+      const stderrChunks: string[] = [];
+      vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+        stderrChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+        return true;
+      }) as typeof process.stderr.write);
+
+      const corruptPayload = '{"sessions":{"allegrolokalnie.pl":{"cookies":{"_ui_key":"SFMyNTY.CORRUPT_SECRET_VAL"';
+      await fs.writeFile(authPath, corruptPayload, 'utf-8');
+
+      const storage = new AuthStorage(authPath);
+      const loaded = await storage.load();
+      expect(loaded).toEqual({ version: 1, sessions: {} });
+
+      const stderrOutput = stderrChunks.join('');
+      expect(stderrOutput).toContain('Failed to parse auth storage JSON; backing up before next write');
+      expect(stderrOutput).not.toContain('CORRUPT_SECRET_VAL');
+
+      // Backup is created when save() overwrites auth.json
+      await storage.save({
+        version: 1,
+        sessions: {
+          'allegrolokalnie.pl': {
+            domain: 'allegrolokalnie.pl',
+            cookies: { _ui_key: 'SFMyNTY.recovered' },
+            userId: 'recovered-user',
+            obtainedAt: Date.now(),
+            expiresAt: Date.now() + DEFAULT_SESSION_TTL_MS,
+          },
+        },
+      });
+
+      const entriesAfterSave = await fs.readdir(tempDir);
+      const backupFiles = entriesAfterSave.filter((name) => name.startsWith('auth.json.corrupt.'));
+      expect(backupFiles).toHaveLength(1);
+      const backupPath = path.join(tempDir, backupFiles[0]!);
+      expect(await fs.readFile(backupPath, 'utf-8')).toBe(corruptPayload);
+      if (process.platform !== 'win32') {
+        const stat = await fs.stat(backupPath);
+        expect(stat.mode & 0o777).toBe(0o600);
+      }
+
+      // Subsequent save() does NOT create another .corrupt.* backup
+      await storage.save({ version: 1, sessions: {} });
+      const entriesAfterSecondSave = await fs.readdir(tempDir);
+      expect(
+        entriesAfterSecondSave.filter((name) => name.startsWith('auth.json.corrupt.'))
+      ).toHaveLength(1);
+
+      // Valid non-object JSON ('null' and '[]') resets pendingCorruptBackup so save() creates NO backup
+      for (const nonObjectJson of ['null', '[]']) {
+        const resetPath = path.join(tempDir, `reset-${nonObjectJson === 'null' ? 'null' : 'arr'}.json`);
+        const resetStorage = new AuthStorage(resetPath);
+        await fs.writeFile(resetPath, '{broken_json', 'utf-8');
+        await resetStorage.load();
+
+        await fs.writeFile(resetPath, nonObjectJson, 'utf-8');
+        expect(await resetStorage.load()).toEqual({ version: 1, sessions: {} });
+        await resetStorage.save({ version: 1, sessions: {} });
+
+        const files = await fs.readdir(tempDir);
+        const unexpectedBackups = files.filter((f) =>
+          f.startsWith(`${path.basename(resetPath)}.corrupt.`)
+        );
+        expect(unexpectedBackups).toHaveLength(0);
+      }
+    });
+
+    it('persists rotated CSRF token from authenticated 2xx data-config HTML (with & without Set-Cookie) without sliding expiresAt unless _ui_key rotates', async () => {
+      const baseAuthedHtml = await readFixture('konto-obserwowane.html');
+      const htmlCsrfNoCookie = baseAuthedHtml.replace('REDACTED_CSRF_TOKEN', 'csrf_no_set_cookie_2');
+      const htmlCsrfWithWdctx = baseAuthedHtml.replace('REDACTED_CSRF_TOKEN', 'csrf_with_wdctx_3');
+      const htmlCsrfWithUiKey = baseAuthedHtml.replace('REDACTED_CSRF_TOKEN', 'csrf_with_uikey_4');
+
+      const requester = vi
+        .fn<HttpRequester>()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {},
+          body: htmlCsrfNoCookie,
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'set-cookie': ['wdctx=wdctx_rot_3; Path=/'] },
+          body: htmlCsrfWithWdctx,
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'set-cookie': ['_ui_key=SFMyNTY.uikey_rot_4; Path=/; HttpOnly'] },
+          body: htmlCsrfWithUiKey,
+        });
+
+      const http = createClient(requester);
+      const storage = new AuthStorage(authPath);
+      const now = Date.now();
+      const initialVerifiedAt = now - 60_000;
+      const initialExpiresAt = now + 5 * 24 * 60 * 60 * 1000;
+
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.initial_steady', wdctx: 'wdctx_v1' },
+        csrfToken: 'csrf_initial_1',
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: now - 120_000,
+        verifiedAt: initialVerifiedAt,
+        expiresAt: initialExpiresAt,
+      });
+
+      const manager = createManager(http, storage);
+      await manager.ensureAuthenticatedSession('allegrolokalnie.pl');
+
+      // 1. Authenticated 2xx data-config HTML WITHOUT Set-Cookie
+      await http.requestText({
+        url: 'https://allegrolokalnie.pl/oferta/item-1',
+        domain: 'allegrolokalnie.pl',
+      });
+      expect(manager.getCachedCsrfToken('allegrolokalnie.pl')).toBe('csrf_no_set_cookie_2');
+      let stored = await storage.getSession('allegrolokalnie.pl');
+      expect(stored?.csrfToken).toBe('csrf_no_set_cookie_2');
+      expect(stored?.verifiedAt).toBeGreaterThan(initialVerifiedAt);
+      expect(stored?.expiresAt).toBe(initialExpiresAt);
+
+      // 2. Authenticated 2xx data-config HTML WITH non-_ui_key Set-Cookie (wdctx)
+      await http.requestText({
+        url: 'https://allegrolokalnie.pl/oferta/item-2',
+        domain: 'allegrolokalnie.pl',
+      });
+      expect(manager.getCachedCsrfToken('allegrolokalnie.pl')).toBe('csrf_with_wdctx_3');
+      stored = await storage.getSession('allegrolokalnie.pl');
+      expect(stored?.csrfToken).toBe('csrf_with_wdctx_3');
+      expect(stored?.cookies.wdctx).toBe('wdctx_rot_3');
+      expect(stored?.expiresAt).toBe(initialExpiresAt);
+
+      // 3. Authenticated 2xx data-config HTML WITH _ui_key rotation -> slides expiresAt
+      const beforeUiRot = Date.now();
+      await http.requestText({
+        url: 'https://allegrolokalnie.pl/oferta/item-3',
+        domain: 'allegrolokalnie.pl',
+      });
+      const afterUiRot = Date.now();
+      expect(manager.getCachedCsrfToken('allegrolokalnie.pl')).toBe('csrf_with_uikey_4');
+      stored = await storage.getSession('allegrolokalnie.pl');
+      expect(stored?.csrfToken).toBe('csrf_with_uikey_4');
+      expect(stored?.cookies._ui_key).toBe('SFMyNTY.uikey_rot_4');
+      expect(stored?.expiresAt).toBeGreaterThan(initialExpiresAt);
+      expect(stored?.expiresAt).toBeGreaterThanOrEqual(beforeUiRot + DEFAULT_SESSION_TTL_MS - 1_000);
+      expect(stored?.expiresAt).toBeLessThanOrEqual(afterUiRot + DEFAULT_SESSION_TTL_MS + 1_000);
+    });
+
+    it('protects in-memory CookieJar _ui_key against 3xx redirects, 4xx/5xx errors, anonymous 200 HTML, and 2xx JSON API _ui_key rotation while allowing wdctx/_cmuid on 2xx JSON', async () => {
+      const authedHtml = await readFixture('konto-obserwowane.html');
+      const anonHtml = await readFixture('oferty-gpus-auctions.html');
+      const now = Date.now();
+      const trustedUiKey = 'SFMyNTY.trusted_in_memory_key';
+      const originalExpiresAt = now + 7 * 24 * 60 * 60 * 1000;
+
+      const requester = vi
+        .fn<HttpRequester>()
+        // 1a. 302 redirect returned directly (allowRedirectResponse: true -> line 1933 ingestResponseCookies)
+        .mockResolvedValueOnce({
+          statusCode: 302,
+          headers: {
+            location: 'https://allegrolokalnie.pl/logowanie',
+            'set-cookie': ['_ui_key=POISON_302; Path=/', 'wdctx=POISON_302_W; Path=/'],
+          },
+          body: '',
+        })
+        // 1b. 302 redirect hop followed by authenticated 200 (manualRedirects: true -> line 2206 ingestResponseCookies)
+        .mockResolvedValueOnce({
+          statusCode: 302,
+          headers: {
+            location: 'https://allegrolokalnie.pl/konto/oferty/obserwowane',
+            'set-cookie': ['_ui_key=POISON_302_HOP; Path=/', 'wdctx=POISON_302_HOP_W; Path=/'],
+          },
+          body: '',
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {},
+          body: authedHtml,
+        })
+        // 2. 404
+        .mockResolvedValueOnce({
+          statusCode: 404,
+          headers: { 'set-cookie': ['_ui_key=POISON_404; Path=/', 'wdctx=POISON_404_W; Path=/'] },
+          body: 'Not Found',
+        })
+        // 3. 500
+        .mockResolvedValueOnce({
+          statusCode: 500,
+          headers: { 'set-cookie': ['_ui_key=POISON_500; Path=/', 'wdctx=POISON_500_W; Path=/'] },
+          body: 'Internal Server Error',
+        })
+        // 4. Anonymous 200 data-config HTML
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {
+            'set-cookie': ['_ui_key=POISON_ANON_200; Path=/', 'wdctx=POISON_ANON_W; Path=/'],
+          },
+          body: anonHtml,
+        })
+        // 5. 2xx JSON API with _ui_key + wdctx + _cmuid
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {
+            'content-type': 'application/json',
+            'set-cookie': [
+              '_ui_key=POISON_JSON_UIKEY; Path=/',
+              'wdctx=ALLOWED_JSON_WDCTX; Path=/',
+              '_cmuid=ALLOWED_JSON_CMUID; Path=/',
+            ],
+          },
+          body: JSON.stringify({ ok: true }),
+        });
+
+      const http = createClient(requester, { maxRetries: 0 });
+      const storage = new AuthStorage(authPath);
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: {
+          _ui_key: trustedUiKey,
+          wdctx: 'initial_wdctx',
+          _cmuid: 'initial_cmuid',
+        },
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: now - 60_000,
+        verifiedAt: now - 60_000,
+        expiresAt: originalExpiresAt,
+      });
+
+      const manager = createManager(http, storage);
+      await manager.ensureAuthenticatedSession('allegrolokalnie.pl');
+
+      // 1a. 3xx direct response
+      const redirRes = await http.requestText({
+        url: 'https://allegrolokalnie.pl/konto/oferty/obserwowane',
+        domain: 'allegrolokalnie.pl',
+        followRedirect: false,
+        allowRedirectResponse: true,
+      });
+      expect(redirRes.statusCode).toBe(302);
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        trustedUiKey
+      );
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', 'wdctx')).toBe(
+        'initial_wdctx'
+      );
+
+      // 1b. 3xx manual redirect hop -> 200
+      const followedRes = await http.requestText({
+        url: 'https://allegrolokalnie.pl/konto',
+        domain: 'allegrolokalnie.pl',
+        manualRedirects: true,
+      });
+      expect(followedRes.statusCode).toBe(200);
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        trustedUiKey
+      );
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', 'wdctx')).toBe(
+        'initial_wdctx'
+      );
+
+      // 2. 4xx error
+      await expect(
+        http.requestText({
+          url: 'https://allegrolokalnie.pl/oferta/missing',
+          domain: 'allegrolokalnie.pl',
+        })
+      ).rejects.toThrow(LokalnieApiError);
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        trustedUiKey
+      );
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', 'wdctx')).toBe(
+        'initial_wdctx'
+      );
+
+      // 3. 5xx error
+      await expect(
+        http.requestText({
+          url: 'https://allegrolokalnie.pl/oferta/boom',
+          domain: 'allegrolokalnie.pl',
+        })
+      ).rejects.toThrow(LokalnieApiError);
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        trustedUiKey
+      );
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', 'wdctx')).toBe(
+        'initial_wdctx'
+      );
+
+      // 4. Anonymous 200 data-config HTML -> blocks in-memory _ui_key and wdctx poisoning
+      await http.requestText({
+        url: 'https://allegrolokalnie.pl/oferty',
+        domain: 'allegrolokalnie.pl',
+      });
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        trustedUiKey
+      );
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', 'wdctx')).toBe(
+        'initial_wdctx'
+      );
+
+      // Re-arm active verifiedUserId and test 5. 2xx JSON API
+      await manager.ensureAuthenticatedSession('allegrolokalnie.pl');
+      await http.requestJson({
+        url: 'https://allegrolokalnie.pl/mobile_api',
+        method: 'POST',
+        domain: 'allegrolokalnie.pl',
+        json: { query: '{ ok }' },
+      });
+
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        trustedUiKey
+      );
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', 'wdctx')).toBe(
+        'ALLOWED_JSON_WDCTX'
+      );
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_cmuid')).toBe(
+        'ALLOWED_JSON_CMUID'
+      );
+
+      const persisted = await storage.getSession('allegrolokalnie.pl');
+      expect(persisted?.cookies._ui_key).toBe(trustedUiKey);
+      expect(persisted?.cookies.wdctx).toBe('ALLOWED_JSON_WDCTX');
+      expect(persisted?.cookies._cmuid).toBe('ALLOWED_JSON_CMUID');
+      expect(persisted?.expiresAt).toBe(originalExpiresAt);
+    });
+
+    it('handles file deletion between load() and save(), repeated load() -> load() -> save(), and concurrent updateSessionCookies + saveSession on corrupt JSON', async () => {
+      // 1. Deleted between load() and save() -> no .corrupt.* file, clean save, resets flag
+      const deletedPath = path.join(tempDir, 'deleted-between.json');
+      await fs.writeFile(deletedPath, '{"broken":', 'utf-8');
+      const delStorage = new AuthStorage(deletedPath);
+      expect(await delStorage.load()).toEqual({ version: 1, sessions: {} });
+      await fs.unlink(deletedPath);
+
+      await delStorage.save({
+        version: 1,
+        sessions: {
+          'allegrolokalnie.pl': {
+            domain: 'allegrolokalnie.pl',
+            cookies: { _ui_key: 'SFMyNTY.after_delete' },
+            userId: 'user-after-del',
+            obtainedAt: Date.now(),
+            expiresAt: Date.now() + DEFAULT_SESSION_TTL_MS,
+          },
+        },
+      });
+      const filesAfterDel = await fs.readdir(tempDir);
+      expect(filesAfterDel.filter((f) => f.startsWith('deleted-between.json.corrupt.'))).toHaveLength(0);
+      expect((await delStorage.getSession('allegrolokalnie.pl'))?.userId).toBe('user-after-del');
+
+      // 2. load() -> load() -> save() on persistent corrupt JSON creates 1 backup
+      const dblPath = path.join(tempDir, 'double-load.json');
+      await fs.writeFile(dblPath, '{"broken_twice":', 'utf-8');
+      const dblStorage = new AuthStorage(dblPath);
+      expect(await dblStorage.load()).toEqual({ version: 1, sessions: {} });
+      expect(await dblStorage.load()).toEqual({ version: 1, sessions: {} });
+      await dblStorage.save({ version: 1, sessions: {} });
+      const filesAfterDbl = await fs.readdir(tempDir);
+      expect(filesAfterDbl.filter((f) => f.startsWith('double-load.json.corrupt.'))).toHaveLength(1);
+
+      // 3a. Concurrent updateSessionCookies -> saveSession on corrupt JSON
+      const concPath1 = path.join(tempDir, 'conc-corrupt-1.json');
+      await fs.writeFile(concPath1, '{"corrupt_conc_1":', 'utf-8');
+      const concStorage1 = new AuthStorage(concPath1);
+
+      const [updRes1] = await Promise.all([
+        concStorage1.updateSessionCookies('allegrolokalnie.pl', { wdctx: 'w_noop' }),
+        concStorage1.saveSession({
+          domain: 'allegrolokalnie.pl',
+          cookies: { _ui_key: 'SFMyNTY.conc_recovered_1' },
+          userId: 'conc-user-1',
+          obtainedAt: Date.now(),
+          expiresAt: Date.now() + DEFAULT_SESSION_TTL_MS,
+        }),
+      ]);
+      expect(updRes1).toEqual({ updated: false, uiKeyRotated: false });
+      const filesConc1 = await fs.readdir(tempDir);
+      expect(filesConc1.filter((f) => f.startsWith('conc-corrupt-1.json.corrupt.'))).toHaveLength(1);
+      expect((await concStorage1.getSession('allegrolokalnie.pl'))?.userId).toBe('conc-user-1');
+
+      // 3b. Concurrent saveSession -> updateSessionCookies on corrupt JSON
+      const concPath2 = path.join(tempDir, 'conc-corrupt-2.json');
+      await fs.writeFile(concPath2, '{"corrupt_conc_2":', 'utf-8');
+      const concStorage2 = new AuthStorage(concPath2);
+
+      const [, updRes2] = await Promise.all([
+        concStorage2.saveSession({
+          domain: 'allegrolokalnie.pl',
+          cookies: { _ui_key: 'SFMyNTY.conc_recovered_2', wdctx: 'w_old' },
+          userId: 'conc-user-2',
+          obtainedAt: Date.now(),
+          expiresAt: Date.now() + DEFAULT_SESSION_TTL_MS,
+        }),
+        concStorage2.updateSessionCookies('allegrolokalnie.pl', { wdctx: 'w_new' }),
+      ]);
+      expect(updRes2).toEqual({ updated: true, uiKeyRotated: false });
+      const filesConc2 = await fs.readdir(tempDir);
+      expect(filesConc2.filter((f) => f.startsWith('conc-corrupt-2.json.corrupt.'))).toHaveLength(1);
+      expect((await concStorage2.getSession('allegrolokalnie.pl'))?.cookies.wdctx).toBe('w_new');
+    });
+
+    it('blocks _ui_key=; Max-Age=0 on anonymous 2xx data-config HTML and cleans up reloadingFromDisk on sync/async verify errors', async () => {
+      const authedHtml = await readFixture('konto-obserwowane.html');
+      const anonHtml = await readFixture('oferty-gpus-auctions.html');
+      const trustedUiKey = 'SFMyNTY.trusted_maxage_key';
+
+      const req = vi
+        .fn<HttpRequester>()
+        // 1. Anonymous 200 data-config HTML with Set-Cookie: _ui_key=; Max-Age=0
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {
+            'set-cookie': ['_ui_key=; Max-Age=0; Path=/', 'wdctx=; Max-Age=0; Path=/'],
+          },
+          body: anonHtml,
+        })
+        // 2. Async failure in getAuthStatus(stored, true)
+        .mockRejectedValueOnce(new Error('async verify boom'))
+        // 3. Sync throw inside requester during completeLogin
+        .mockImplementationOnce(() => {
+          throw new Error('sync verify boom');
+        })
+        // 4. Async failure in ensureAuthenticatedSession (env)
+        .mockResolvedValueOnce({
+          statusCode: 401,
+          headers: {},
+          body: 'Unauthorized',
+        });
+
+      const http = createClient(req, { maxRetries: 0 });
+      const storage = new AuthStorage(authPath);
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: trustedUiKey, wdctx: 'w_keep' },
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: Date.now(),
+        expiresAt: Date.now() + DEFAULT_SESSION_TTL_MS,
+      });
+
+      const manager = createManager(http, storage);
+      await manager.ensureAuthenticatedSession('allegrolokalnie.pl');
+
+      // 1. Anonymous 200 data-config HTML with Max-Age=0 must NOT delete _ui_key or wdctx
+      await http.requestText({
+        url: 'https://allegrolokalnie.pl/oferty',
+        domain: 'allegrolokalnie.pl',
+      });
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        trustedUiKey
+      );
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', 'wdctx')).toBe('w_keep');
+      expect((await storage.getSession('allegrolokalnie.pl'))?.cookies._ui_key).toBe(trustedUiKey);
+
+      const reloadingSet = (manager as unknown as { reloadingFromDisk: Set<string> })
+        .reloadingFromDisk;
+
+      // 2. getAuthStatus(stored, true) async error -> reloadingFromDisk cleaned up
+      const statusAfterAsyncErr = await manager.getAuthStatus('allegrolokalnie.pl', true);
+      expect(statusAfterAsyncErr.remoteVerified).toBe(false);
+      expect(reloadingSet.has('allegrolokalnie.pl')).toBe(false);
+
+      // 3. completeLogin sync throw -> reloadingFromDisk cleaned up
+      await expect(
+        manager.completeLogin('_ui_key=SFMyNTY.sync_fail', 'allegrolokalnie.pl')
+      ).rejects.toThrow('sync verify boom');
+      expect(reloadingSet.has('allegrolokalnie.pl')).toBe(false);
+
+      // 4. ensureAuthenticatedSession(env) 401 -> reloadingFromDisk cleaned up
+      process.env.LOKALNIE_SESSION_COOKIE = '_ui_key=SFMyNTY.env_fail_cleanup';
+      await expect(manager.ensureAuthenticatedSession('allegrolokalnie.pl')).rejects.toThrow(
+        LokalnieApiError
+      );
+      expect(reloadingSet.has('allegrolokalnie.pl')).toBe(false);
+
+      // Guard still active after cleanup (not stuck in reloadingFromDisk)
+      delete process.env.LOKALNIE_SESSION_COOKIE;
+      req.mockResolvedValueOnce({ statusCode: 200, headers: {}, body: authedHtml });
+      await manager.getAuthStatus('allegrolokalnie.pl', true);
+      req.mockResolvedValueOnce({
+        statusCode: 404,
+        headers: { 'set-cookie': ['_ui_key=POISON_AFTER_CLEANUP; Path=/'] },
+        body: 'Not Found',
+      });
+      await expect(
+        http.requestText({ url: 'https://allegrolokalnie.pl/missing', domain: 'allegrolokalnie.pl' })
+      ).rejects.toThrow(LokalnieApiError);
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        trustedUiKey
+      );
+    });
+
+    it('preserves _ui_key in both CookieJar and auth.json when authenticated 2xx data-config HTML sends _ui_key=; Max-Age=0 while allowing wdctx and non-empty _ui_key rotation', async () => {
+      const authedHtml = await readFixture('konto-obserwowane.html');
+      const trustedUiKey = 'SFMyNTY.steady_trusted_key';
+      const now = Date.now();
+      const initialExpiresAt = now + 7 * 24 * 60 * 60 * 1000;
+
+      const req = vi
+        .fn<HttpRequester>()
+        // 1. Authenticated 2xx data-config HTML with _ui_key=; Max-Age=0 alongside wdctx=w2
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {
+            'set-cookie': ['_ui_key=; Max-Age=0; Path=/', 'wdctx=w2; Path=/'],
+          },
+          body: authedHtml,
+        })
+        // 2. Authenticated 2xx data-config HTML with non-empty _ui_key rotation
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {
+            'set-cookie': ['_ui_key=SFMyNTY.rotated_non_empty; Path=/; HttpOnly'],
+          },
+          body: authedHtml,
+        });
+
+      const http = createClient(req, { maxRetries: 0 });
+      const storage = new AuthStorage(authPath);
+      await storage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: trustedUiKey, wdctx: 'w1' },
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: now - 60_000,
+        verifiedAt: now - 60_000,
+        expiresAt: initialExpiresAt,
+      });
+
+      const manager = createManager(http, storage);
+      await manager.ensureAuthenticatedSession('allegrolokalnie.pl');
+
+      // 1. Max-Age=0 deletion for _ui_key is prevented in both jar & auth.json, while wdctx=w2 is updated
+      await http.requestText({
+        url: 'https://allegrolokalnie.pl/oferta/auth-maxage',
+        domain: 'allegrolokalnie.pl',
+      });
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        trustedUiKey
+      );
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', 'wdctx')).toBe('w2');
+
+      const afterMaxAge = await storage.getSession('allegrolokalnie.pl');
+      expect(afterMaxAge?.cookies._ui_key).toBe(trustedUiKey);
+      expect(afterMaxAge?.cookies.wdctx).toBe('w2');
+      expect(afterMaxAge?.expiresAt).toBe(initialExpiresAt);
+
+      // 2. Non-empty _ui_key rotation still succeeds in both jar & auth.json and slides expiresAt
+      await http.requestText({
+        url: 'https://allegrolokalnie.pl/oferta/auth-rotate',
+        domain: 'allegrolokalnie.pl',
+      });
+      expect(await http.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        'SFMyNTY.rotated_non_empty'
+      );
+      const afterRotation = await storage.getSession('allegrolokalnie.pl');
+      expect(afterRotation?.cookies._ui_key).toBe('SFMyNTY.rotated_non_empty');
+      expect(afterRotation?.cookies.wdctx).toBe('w2');
+      expect(afterRotation?.expiresAt).toBeGreaterThan(initialExpiresAt);
+    });
+  });
 });

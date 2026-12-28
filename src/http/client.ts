@@ -110,6 +110,26 @@ export type CookieUpdateListener = (
   meta?: CookieUpdateMeta
 ) => Promise<void> | void;
 
+/**
+ * Decision returned by a `CookieIngestGuard` controlling whether response cookies
+ * are ingested into the in-memory CookieJar.
+ */
+export type CookieIngestDecision =
+  | boolean
+  | {
+      readonly allow: boolean;
+      readonly blockedCookieNames?: ReadonlySet<string>;
+      readonly preventDeletionCookieNames?: ReadonlySet<string>;
+    };
+
+/**
+ * Pre-validation hook evaluated before response `Set-Cookie` headers mutate the CookieJar.
+ */
+export type CookieIngestGuard = (
+  domain: LokalnieDomain,
+  meta: CookieUpdateMeta
+) => CookieIngestDecision | Promise<CookieIngestDecision>;
+
 export interface HttpRequestOptions {
   url: string;
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
@@ -168,6 +188,7 @@ export interface LokalnieHttpClientConfig {
   proxyResolver?: ProxyResolver;
   sessionRefreshProvider?: SessionRefreshProvider;
   cookieUpdateListener?: CookieUpdateListener;
+  cookieIngestGuard?: CookieIngestGuard;
   wafCooldownMs?: number;
   wafCooldownStepsMs?: readonly number[];
   maxResponseBytes?: number;
@@ -1132,6 +1153,7 @@ export class LokalnieHttpClient {
   private readonly proxyResolver?: ProxyResolver;
   private sessionRefreshProvider?: SessionRefreshProvider;
   private cookieUpdateListener?: CookieUpdateListener;
+  private cookieIngestGuard?: CookieIngestGuard;
   private readonly wafCooldownMs: number;
   private readonly wafCooldownStepsMs: readonly number[];
   private readonly maxResponseBytes: number;
@@ -1199,6 +1221,7 @@ export class LokalnieHttpClient {
     this.proxyResolver = config.proxyResolver;
     this.sessionRefreshProvider = config.sessionRefreshProvider;
     this.cookieUpdateListener = config.cookieUpdateListener;
+    this.cookieIngestGuard = config.cookieIngestGuard;
     this.wafCooldownMs =
       config.wafCooldownMs !== undefined &&
       Number.isFinite(config.wafCooldownMs) &&
@@ -1280,6 +1303,13 @@ export class LokalnieHttpClient {
    */
   public setCookieUpdateListener(listener?: CookieUpdateListener): void {
     this.cookieUpdateListener = listener;
+  }
+
+  /**
+   * Registers or clears a pre-validation guard evaluated before ingesting response `Set-Cookie` headers.
+   */
+  public setCookieIngestGuard(guard?: CookieIngestGuard): void {
+    this.cookieIngestGuard = guard;
   }
 
   public getProxyUrl(): string | undefined {
@@ -2361,13 +2391,40 @@ export class LokalnieHttpClient {
     rawSetCookie: string | string[] | undefined,
     meta?: CookieUpdateMeta
   ): Promise<void> {
-    const changedNames = await this.cookieJar.ingestSetCookieHeaders(domain, rawSetCookie);
+    let blockedCookieNames: ReadonlySet<string> | undefined;
+    let preventDeletionCookieNames: ReadonlySet<string> | undefined;
+    if (this.cookieIngestGuard && meta) {
+      const decision = await this.cookieIngestGuard(domain, meta);
+      const allow = typeof decision === 'boolean' ? decision : decision.allow;
+      if (!allow) {
+        return;
+      }
+      if (typeof decision !== 'boolean') {
+        blockedCookieNames = decision.blockedCookieNames;
+        preventDeletionCookieNames = decision.preventDeletionCookieNames;
+      }
+    }
+
+    const ingestOptions =
+      blockedCookieNames || preventDeletionCookieNames
+        ? {
+            ...(blockedCookieNames ? { blockedCookieNames } : {}),
+            ...(preventDeletionCookieNames ? { preventDeletionCookieNames } : {}),
+          }
+        : undefined;
+    const changedNames = await this.cookieJar.ingestSetCookieHeaders(
+      domain,
+      rawSetCookie,
+      ingestOptions
+    );
+    const hasDataConfigBody =
+      typeof meta?.body === 'string' && meta.body.toLowerCase().includes('data-config');
     if (
       !this.cookieUpdateListener ||
-      changedNames.length === 0 ||
       !meta ||
       meta.statusCode < 200 ||
-      meta.statusCode >= 300
+      meta.statusCode >= 300 ||
+      (changedNames.length === 0 && !hasDataConfigBody)
     ) {
       return;
     }

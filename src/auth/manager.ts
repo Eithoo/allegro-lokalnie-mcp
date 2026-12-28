@@ -235,15 +235,43 @@ export class AuthManager {
     this.refreshCooldownMs = resolveRefreshCooldownMs(options.refreshCooldownMs);
     this.expiryAlertHours = resolveExpiryAlertHours(options.expiryAlertHours);
 
+    this.httpClient.setCookieIngestGuard((domain, meta) => {
+      if (this.reloadingFromDisk.has(domain)) {
+        return true;
+      }
+      const expectedUserId = this.verifiedUserIds.get(domain);
+      if (!expectedUserId) {
+        return true;
+      }
+      if (meta.statusCode < 200 || meta.statusCode >= 300) {
+        return false;
+      }
+      if (typeof meta.body === 'string' && /<html\b[^>]*\bdata-config\s*=/i.test(meta.body)) {
+        const extracted = extractAuthStateFromHtml(meta.body);
+        if (!extracted.authenticated) {
+          this.verifiedUserIds.delete(domain);
+          this.bumpSessionGeneration(domain);
+          return false;
+        }
+        if (extracted.userId !== expectedUserId) {
+          return false;
+        }
+        return { allow: true, preventDeletionCookieNames: new Set(['_ui_key']) };
+      }
+      return { allow: true, blockedCookieNames: new Set(['_ui_key']) };
+    });
+
     this.httpClient.setCookieUpdateListener(async (domain, cookies, changedNames, meta) => {
       const expectedUserId = this.verifiedUserIds.get(domain);
       const startGeneration = this.getSessionGeneration(domain);
-      if (!expectedUserId || this.reloadingFromDisk.has(domain) || this.getEnvSessionCookie()) {
+      if (!expectedUserId || this.reloadingFromDisk.has(domain)) {
+        return;
+      }
+      if (!meta || meta.statusCode < 200 || meta.statusCode >= 300) {
         return;
       }
 
-      let allowUiKeyRotation = false;
-      const body = meta?.body;
+      const body = meta.body;
       const hasDataConfigHtml =
         typeof body === 'string' &&
         body.includes('data-config') &&
@@ -259,9 +287,65 @@ export class AuthManager {
         if (extracted.userId !== expectedUserId) {
           return;
         }
-        if (changedNames.includes('_ui_key') && meta?.statusCode === 200) {
-          allowUiKeyRotation = true;
+
+        const previousCsrfToken = this.csrfTokens.get(domain);
+        if (extracted.csrfToken) {
+          this.csrfTokens.set(domain, extracted.csrfToken);
         }
+
+        if (this.getEnvSessionCookie()) {
+          return;
+        }
+
+        if (
+          changedNames.length === 0 &&
+          (!extracted.csrfToken || extracted.csrfToken === previousCsrfToken)
+        ) {
+          return;
+        }
+
+        const allowUiKeyRotation = changedNames.includes('_ui_key');
+
+        try {
+          await this.runWithSessionLockIfNeeded(domain, async () => {
+            if (
+              this.getSessionGeneration(domain) !== startGeneration ||
+              this.verifiedUserIds.get(domain) !== expectedUserId ||
+              this.reloadingFromDisk.has(domain) ||
+              this.getEnvSessionCookie()
+            ) {
+              return;
+            }
+
+            const result = await this.storage.updateSessionCookies(domain, cookies, {
+              allowUiKeyRotation,
+              expectedUserId,
+              csrfToken: extracted.csrfToken,
+            });
+            if (result.updated) {
+              await this.recordFileMtime(domain);
+              if (result.uiKeyRotated) {
+                this.bumpSessionGeneration(domain);
+                logger.info(`Rotated _ui_key session cookie persisted to auth.json for ${domain}`, {
+                  changedNames,
+                });
+              } else {
+                logger.debug(`Updated session cookies in auth.json for ${domain}`, {
+                  changedNames,
+                });
+              }
+            }
+          });
+        } catch (error) {
+          logger.warn(`Failed to persist rotated Set-Cookie values for ${domain}`, {
+            error: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+          });
+        }
+        return;
+      }
+
+      if (changedNames.length === 0 || this.getEnvSessionCookie()) {
+        return;
       }
 
       try {
@@ -276,20 +360,14 @@ export class AuthManager {
           }
 
           const result = await this.storage.updateSessionCookies(domain, cookies, {
-            allowUiKeyRotation,
+            allowUiKeyRotation: false,
             expectedUserId,
           });
           if (result.updated) {
             await this.recordFileMtime(domain);
-            if (result.uiKeyRotated) {
-              logger.info(`Rotated _ui_key session cookie persisted to auth.json for ${domain}`, {
-                changedNames,
-              });
-            } else {
-              logger.debug(`Updated session cookies in auth.json for ${domain}`, {
-                changedNames,
-              });
-            }
+            logger.debug(`Updated session cookies in auth.json for ${domain}`, {
+              changedNames,
+            });
           }
         });
       } catch (error) {
@@ -300,7 +378,7 @@ export class AuthManager {
     });
   }
 
-  private getSessionGeneration(domain: LokalnieDomain): number {
+  public getSessionGeneration(domain: LokalnieDomain = DEFAULT_DOMAIN): number {
     return this.sessionGenerations.get(domain) ?? 0;
   }
 
@@ -752,12 +830,13 @@ export class AuthManager {
         }
 
         if (verifyRemote) {
+          const jar = this.httpClient.getCookieJar();
+          const priorCookies = await jar.getCookiesSnapshot(domain);
+          const priorUa = jar.getUserAgent(domain);
           this.reloadingFromDisk.add(domain);
           try {
-            await this.httpClient.getCookieJar().setCookies(domain, parsed.cookies);
-            if (parsed.userAgent) {
-              this.httpClient.getCookieJar().setUserAgent(domain, parsed.userAgent);
-            }
+            await jar.setCookies(domain, parsed.cookies, true);
+            jar.setUserAgent(domain, parsed.userAgent);
             const verified = await this.verifySessionRemote(domain);
             if (verified.csrfToken) {
               this.csrfTokens.set(domain, verified.csrfToken);
@@ -780,17 +859,47 @@ export class AuthManager {
               remoteVerified: true,
               storagePath,
             };
-          } catch {
-            this.bumpSessionGeneration(domain);
-            this.verifiedUserIds.delete(domain);
-            this.csrfTokens.delete(domain);
-            this.verifiedEnvCookies.delete(domain);
+          } catch (error) {
+            await jar.setCookies(domain, priorCookies, true);
+            jar.setUserAgent(domain, priorUa);
+
+            if (error instanceof LokalnieWafError) {
+              throw error;
+            }
+
+            const isTrueAuthFailure =
+              error instanceof LokalnieAuthError ||
+              (error instanceof LokalnieApiError &&
+                (error.statusCode === 401 ||
+                  error.statusCode === 403 ||
+                  (error.statusCode >= 300 && error.statusCode < 400)));
+
+            if (isTrueAuthFailure) {
+              this.bumpSessionGeneration(domain);
+              this.verifiedUserIds.delete(domain);
+              this.csrfTokens.delete(domain);
+              this.verifiedEnvCookies.delete(domain);
+              return {
+                domain,
+                authenticated: false,
+                source: 'env',
+                isExpired: true,
+                hasCsrfToken: false,
+                cookieNames,
+                remoteVerified: false,
+                storagePath,
+              };
+            }
+
+            const envMatchesVerified = this.verifiedEnvCookies.get(domain) === envRaw;
+            const verifiedUserId = this.verifiedUserIds.get(domain);
             return {
               domain,
-              authenticated: false,
+              authenticated: envMatchesVerified,
               source: 'env',
-              isExpired: true,
-              hasCsrfToken: false,
+              isExpired: false,
+              ...(envMatchesVerified && verifiedUserId ? { userId: verifiedUserId } : {}),
+              hasCsrfToken: envMatchesVerified ? this.csrfTokens.has(domain) : false,
               cookieNames,
               remoteVerified: false,
               storagePath,
@@ -832,12 +941,13 @@ export class AuthManager {
 
       if (verifyRemote && !isExpired) {
         this.maybeNotifyExpiryWarning(domain, stored);
+        const jar = this.httpClient.getCookieJar();
+        const priorCookies = await jar.getCookiesSnapshot(domain);
+        const priorUa = jar.getUserAgent(domain);
         this.reloadingFromDisk.add(domain);
         try {
-          await this.httpClient.getCookieJar().setCookies(domain, stored.cookies);
-          if (stored.userAgent) {
-            this.httpClient.getCookieJar().setUserAgent(domain, stored.userAgent);
-          }
+          await jar.setCookies(domain, stored.cookies, true);
+          jar.setUserAgent(domain, stored.userAgent);
           const verified = await this.verifySessionRemote(domain);
           if (verified.csrfToken) {
             this.csrfTokens.set(domain, verified.csrfToken);
@@ -846,6 +956,16 @@ export class AuthManager {
           }
           if (verified.userId) {
             this.verifiedUserIds.set(domain, verified.userId);
+          }
+          if (verified.csrfToken && verified.csrfToken !== stored.csrfToken) {
+            const csrfSave = await this.storage.updateSessionCookies(
+              domain,
+              {},
+              { expectedUserId: verified.userId, csrfToken: verified.csrfToken }
+            );
+            if (csrfSave.updated) {
+              await this.recordFileMtime(domain);
+            }
           }
           return {
             domain,
@@ -861,21 +981,52 @@ export class AuthManager {
             remoteVerified: true,
             storagePath,
           };
-        } catch {
-          this.bumpSessionGeneration(domain);
-          this.verifiedUserIds.delete(domain);
-          this.csrfTokens.delete(domain);
-          this.verifiedEnvCookies.delete(domain);
+        } catch (error) {
+          await jar.setCookies(domain, priorCookies, true);
+          jar.setUserAgent(domain, priorUa);
+
+          if (error instanceof LokalnieWafError) {
+            throw error;
+          }
+
+          const isTrueAuthFailure =
+            error instanceof LokalnieAuthError ||
+            (error instanceof LokalnieApiError &&
+              (error.statusCode === 401 ||
+                error.statusCode === 403 ||
+                (error.statusCode >= 300 && error.statusCode < 400)));
+
+          if (isTrueAuthFailure) {
+            this.bumpSessionGeneration(domain);
+            this.verifiedUserIds.delete(domain);
+            this.csrfTokens.delete(domain);
+            this.verifiedEnvCookies.delete(domain);
+            return {
+              domain,
+              authenticated: false,
+              source: 'stored',
+              isExpired: true,
+              userId: stored.userId,
+              hasCsrfToken: Boolean(stored.csrfToken),
+              cookieNames: Object.keys(stored.cookies),
+              expiresAt: new Date(stored.expiresAt).toISOString(),
+              expiresInSeconds: 0,
+              remoteVerified: false,
+              storagePath,
+            };
+          }
+
           return {
             domain,
-            authenticated: false,
+            authenticated: true,
             source: 'stored',
-            isExpired: true,
+            isExpired: false,
             userId: stored.userId,
-            hasCsrfToken: Boolean(stored.csrfToken),
+            allegroId: stored.allegroId,
+            hasCsrfToken: Boolean(stored.csrfToken ?? this.csrfTokens.get(domain)),
             cookieNames: Object.keys(stored.cookies),
             expiresAt: new Date(stored.expiresAt).toISOString(),
-            expiresInSeconds: 0,
+            expiresInSeconds: Math.max(0, Math.floor(remainingMs / 1000)),
             remoteVerified: false,
             storagePath,
           };
@@ -957,11 +1108,9 @@ export class AuthManager {
     if (envRaw) {
       try {
         const parsed = parseCookieString(envRaw);
-        if (parsed.cookies._ui_key) {
-          return true;
-        }
+        return Boolean(parsed.cookies._ui_key);
       } catch {
-        // Ignore malformed env cookie in hint check
+        return false;
       }
     }
 
@@ -1193,14 +1342,31 @@ export class AuthManager {
 
       // 1. Env var takes precedence over disk storage (expired auth.json must NEVER override env var)
       if (envRaw) {
-        const parsed = parseCookieString(envRaw);
-        if (parsed.cookies._ui_key) {
-          await jar.setCookies(domain, parsed.cookies);
-          if (parsed.userAgent) {
+        let parsed: ReturnType<typeof parseCookieString>;
+        try {
+          parsed = parseCookieString(envRaw);
+        } catch (error) {
+          throw new LokalnieAuthError(
+            `Invalid LOKALNIE_SESSION_COOKIE for ${domain}: ${redactSensitiveText(
+              error instanceof Error ? error.message : String(error)
+            )}`,
+            { cause: error }
+          );
+        }
+        if (!parsed.cookies._ui_key) {
+          throw new LokalnieAuthError(
+            `LOKALNIE_SESSION_COOKIE for ${domain} does not contain an _ui_key cookie.`
+          );
+        }
+
+        const envChanged = this.verifiedEnvCookies.get(domain) !== envRaw;
+        if (envChanged || !this.verifiedUserIds.has(domain) || !this.csrfTokens.has(domain)) {
+          const priorCookies = await jar.getCookiesSnapshot(domain);
+          const priorUa = jar.getUserAgent(domain);
+          this.reloadingFromDisk.add(domain);
+          try {
+            await jar.setCookies(domain, parsed.cookies, true);
             jar.setUserAgent(domain, parsed.userAgent);
-          }
-          const envChanged = this.verifiedEnvCookies.get(domain) !== envRaw;
-          if (envChanged || !this.verifiedUserIds.has(domain) || !this.csrfTokens.has(domain)) {
             const verified = await this.verifySessionRemote(domain);
             if (verified.userId) {
               this.verifiedUserIds.set(domain, verified.userId);
@@ -1213,12 +1379,22 @@ export class AuthManager {
               this.csrfTokens.delete(domain);
             }
             this.verifiedEnvCookies.set(domain, envRaw);
+          } catch (error) {
+            await jar.setCookies(domain, priorCookies, true);
+            jar.setUserAgent(domain, priorUa);
+            this.verifiedEnvCookies.delete(domain);
+            this.verifiedUserIds.delete(domain);
+            this.csrfTokens.delete(domain);
+            throw error;
+          } finally {
+            this.reloadingFromDisk.delete(domain);
           }
-          return {
-            userId: this.verifiedUserIds.get(domain),
-            csrfToken: this.csrfTokens.get(domain),
-          };
         }
+
+        return {
+          userId: this.verifiedUserIds.get(domain),
+          csrfToken: this.csrfTokens.get(domain),
+        };
       }
 
       // 2. Stored session on disk (reloaded automatically if auth.json changed on disk)

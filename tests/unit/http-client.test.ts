@@ -1841,4 +1841,220 @@ describe('Milestone 2 — CookieJar & LokalnieHttpClient', () => {
       );
     });
   });
+
+  describe('CookieIngestGuard, blockedCookieNames & 2xx data-config Listener', () => {
+    it('LokalnieCookieJar.ingestSetCookieHeaders honors blockedCookieNames for both updates and expirations', async () => {
+      const jar = new LokalnieCookieJar();
+      await jar.setCookies('allegrolokalnie.pl', {
+        _ui_key: 'keep_ui_key',
+        wdctx: 'old_wdctx',
+      });
+
+      const changed = await jar.ingestSetCookieHeaders(
+        'allegrolokalnie.pl',
+        [
+          '_ui_key=evil_ui_key; Path=/; HttpOnly',
+          'wdctx=new_wdctx; Path=/',
+          '_cmuid=new_cmuid; Path=/',
+        ],
+        { blockedCookieNames: new Set(['_ui_key']) }
+      );
+
+      expect(changed).toEqual(['wdctx', '_cmuid']);
+      expect(await jar.getCookie('allegrolokalnie.pl', '_ui_key')).toBe('keep_ui_key');
+      expect(await jar.getCookie('allegrolokalnie.pl', 'wdctx')).toBe('new_wdctx');
+      expect(await jar.getCookie('allegrolokalnie.pl', '_cmuid')).toBe('new_cmuid');
+
+      // Blocked cookie cannot be deleted via Max-Age=0 either
+      const changedOnExpire = await jar.ingestSetCookieHeaders(
+        'allegrolokalnie.pl',
+        ['_ui_key=; Max-Age=0; Path=/', 'wdctx=; Max-Age=0; Path=/'],
+        { blockedCookieNames: new Set(['_ui_key']) }
+      );
+      expect(changedOnExpire).toEqual(['wdctx']);
+      expect(await jar.getCookie('allegrolokalnie.pl', '_ui_key')).toBe('keep_ui_key');
+      expect(await jar.getCookie('allegrolokalnie.pl', 'wdctx')).toBeUndefined();
+    });
+
+    it('LokalnieHttpClient cookieIngestGuard blocks false decisions, forwards blockedCookieNames, and invokes cookieUpdateListener on 2xx data-config HTML without Set-Cookie', async () => {
+      const htmlWithDataConfig =
+        '<html data-config="{}"><head><meta name="csrf-token" content="rot_1"></head></html>';
+
+      const req = vi
+        .fn<HttpRequester>()
+        // 1. Guard returns false -> zero jar mutation, listener NOT called
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'set-cookie': ['_ui_key=evil_blocked; Path=/', 'wdctx=evil_w; Path=/'] },
+          body: '<html>plain</html>',
+        })
+        // 2. Guard returns { allow: true, blockedCookieNames: Set(['_ui_key']) } -> wdctx updated, _ui_key preserved
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'set-cookie': ['_ui_key=evil_json; Path=/', 'wdctx=allowed_w; Path=/'] },
+          body: JSON.stringify({ ok: true }),
+        })
+        // 3. 2xx data-config HTML WITHOUT Set-Cookie -> listener still triggered with changedNames=[]
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {},
+          body: htmlWithDataConfig,
+        })
+        // 4. 2xx plain HTML WITHOUT Set-Cookie and WITHOUT data-config -> listener NOT called
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {},
+          body: '<html>no config here</html>',
+        })
+        // 5. 500 error with Set-Cookie + data-config -> listener NOT called
+        .mockResolvedValueOnce({
+          statusCode: 500,
+          headers: { 'set-cookie': ['wdctx=err_w; Path=/'] },
+          body: htmlWithDataConfig,
+        });
+
+      const listener = vi.fn();
+      const guard = vi.fn(async (_domain, meta) => {
+        if (meta.body === '<html>plain</html>') {
+          return false;
+        }
+        if (meta.statusCode === 200 && meta.body === JSON.stringify({ ok: true })) {
+          return { allow: true, blockedCookieNames: new Set(['_ui_key']) };
+        }
+        return true;
+      });
+
+      const client = createClient({
+        requester: req,
+        maxRetries: 0,
+        cookieUpdateListener: listener,
+        cookieIngestGuard: guard,
+      });
+      await client.getCookieJar().setCookies('allegrolokalnie.pl', { _ui_key: 'trusted_key' });
+
+      // 1. Blocked by guard returning false
+      await client.requestText({ url: 'https://allegrolokalnie.pl/plain' });
+      expect(await client.getCookieJar().getCookiesSnapshot('allegrolokalnie.pl')).toEqual({
+        _ui_key: 'trusted_key',
+      });
+      expect(listener).not.toHaveBeenCalled();
+
+      // 2. Partial block via blockedCookieNames
+      await client.requestJson({ url: 'https://allegrolokalnie.pl/mobile_api', method: 'POST' });
+      expect(await client.getCookieJar().getCookiesSnapshot('allegrolokalnie.pl')).toEqual({
+        _ui_key: 'trusted_key',
+        wdctx: 'allowed_w',
+      });
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener).toHaveBeenLastCalledWith(
+        'allegrolokalnie.pl',
+        { _ui_key: 'trusted_key', wdctx: 'allowed_w' },
+        ['wdctx'],
+        { statusCode: 200, body: JSON.stringify({ ok: true }) }
+      );
+
+      // 3. 2xx data-config HTML without Set-Cookie triggers listener
+      await client.requestText({ url: 'https://allegrolokalnie.pl/oferta/123' });
+      expect(listener).toHaveBeenCalledTimes(2);
+      expect(listener).toHaveBeenLastCalledWith(
+        'allegrolokalnie.pl',
+        { _ui_key: 'trusted_key', wdctx: 'allowed_w' },
+        [],
+        { statusCode: 200, body: htmlWithDataConfig }
+      );
+
+      // 4. 2xx without Set-Cookie and without data-config does NOT trigger listener
+      await client.requestText({ url: 'https://allegrolokalnie.pl/static' });
+      expect(listener).toHaveBeenCalledTimes(2);
+
+      // 5. Non-2xx (500) does NOT trigger listener even if data-config is present
+      await expect(
+        client.requestText({ url: 'https://allegrolokalnie.pl/error' })
+      ).rejects.toThrow(LokalnieApiError);
+      expect(listener).toHaveBeenCalledTimes(2);
+      expect(await client.getCookieJar().getCookie('allegrolokalnie.pl', 'wdctx')).toBe('err_w');
+
+      // Verify setCookieIngestGuard clears/replaces the guard
+      client.setCookieIngestGuard(() => false);
+      req.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { 'set-cookie': ['wdctx=blocked_after_set; Path=/'] },
+        body: 'ok',
+      });
+      await client.requestText({ url: 'https://allegrolokalnie.pl/after-set' });
+      expect(await client.getCookieJar().getCookie('allegrolokalnie.pl', 'wdctx')).toBe('err_w');
+    });
+
+    it('LokalnieCookieJar and cookieIngestGuard honor preventDeletionCookieNames (blocking Max-Age=0 deletion while allowing non-empty updates)', async () => {
+      const jar = new LokalnieCookieJar();
+      await jar.setCookies('allegrolokalnie.pl', { _ui_key: 'keep_key', wdctx: 'old_w' });
+
+      // 1. Direct CookieJar: blocks Max-Age=0 deletion for _ui_key, deletes wdctx, then allows non-empty _ui_key rotation
+      const changedOnDelete = await jar.ingestSetCookieHeaders(
+        'allegrolokalnie.pl',
+        ['_ui_key=; Max-Age=0; Path=/', 'wdctx=; Max-Age=0; Path=/'],
+        { preventDeletionCookieNames: new Set(['_ui_key']) }
+      );
+      expect(changedOnDelete).toEqual(['wdctx']);
+      expect(await jar.getCookie('allegrolokalnie.pl', '_ui_key')).toBe('keep_key');
+      expect(await jar.getCookie('allegrolokalnie.pl', 'wdctx')).toBeUndefined();
+
+      const changedOnRotate = await jar.ingestSetCookieHeaders(
+        'allegrolokalnie.pl',
+        ['_ui_key=rotated_key; Path=/'],
+        { preventDeletionCookieNames: new Set(['_ui_key']) }
+      );
+      expect(changedOnRotate).toEqual(['_ui_key']);
+      expect(await jar.getCookie('allegrolokalnie.pl', '_ui_key')).toBe('rotated_key');
+
+      // 2. LokalnieHttpClient forwards preventDeletionCookieNames from cookieIngestGuard
+      const req = vi
+        .fn<HttpRequester>()
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'set-cookie': ['_ui_key=; Max-Age=0; Path=/', 'wdctx=w_next; Path=/'] },
+          body: 'ok',
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'set-cookie': ['_ui_key=fresh_key; Path=/'] },
+          body: 'ok',
+        });
+
+      const listener = vi.fn();
+      const client = createClient({
+        requester: req,
+        maxRetries: 0,
+        cookieUpdateListener: listener,
+        cookieIngestGuard: () => ({
+          allow: true,
+          preventDeletionCookieNames: new Set(['_ui_key']),
+        }),
+      });
+      await client.getCookieJar().setCookies('allegrolokalnie.pl', { _ui_key: 'trusted_key' });
+
+      await client.requestText({ url: 'https://allegrolokalnie.pl/step1' });
+      expect(await client.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        'trusted_key'
+      );
+      expect(await client.getCookieJar().getCookie('allegrolokalnie.pl', 'wdctx')).toBe('w_next');
+      expect(listener).toHaveBeenLastCalledWith(
+        'allegrolokalnie.pl',
+        { _ui_key: 'trusted_key', wdctx: 'w_next' },
+        ['wdctx'],
+        { statusCode: 200, body: 'ok' }
+      );
+
+      await client.requestText({ url: 'https://allegrolokalnie.pl/step2' });
+      expect(await client.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        'fresh_key'
+      );
+      expect(listener).toHaveBeenLastCalledWith(
+        'allegrolokalnie.pl',
+        { _ui_key: 'fresh_key', wdctx: 'w_next' },
+        ['_ui_key'],
+        { statusCode: 200, body: 'ok' }
+      );
+    });
+  });
 });
