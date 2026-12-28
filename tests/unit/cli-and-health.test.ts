@@ -268,7 +268,7 @@ describe('Milestone 6 — Diagnostics, Server Factory & Strict CLI', () => {
       expect(report.autoRefresh).toEqual({
         configuredMode: 'cmd',
         webhookConfigured: true,
-        webhookUrl: 'https://hooks.example.com/session-alerts',
+        webhookUrl: 'https://hooks.example.com/***',
         keepAliveEnabled: true,
         cooldownActive: true,
         cooldownUntil: new Date(cooldownUntil).toISOString(),
@@ -400,6 +400,88 @@ describe('Milestone 6 — Diagnostics, Server Factory & Strict CLI', () => {
       expect(unhandled).toEqual([]);
     } finally {
       process.off('unhandledRejection', onUnhandled);
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts AbortSignal on probe_network timeout so queued and in-flight requests cancel cleanly', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    try {
+      tempDir = await fs.mkdtemp(path.join(ROOT_DIR, '.tmp-health-abort-'));
+      const storage = new AuthStorage(path.join(tempDir, 'auth.json'));
+      vi.spyOn(storage, 'load').mockResolvedValue({ version: 1, sessions: {} });
+
+      // Part A: Queued request in pacing sleep is cancelled before requester() is ever invoked
+      const queuedRequester = vi.fn<HttpRequester>().mockResolvedValue({
+        statusCode: 200,
+        headers: {},
+        body: '<html>ok</html>',
+      });
+      const queuedHttp = new LokalnieHttpClient({
+        requester: queuedRequester,
+        baseRetryDelayMs: 0,
+        minRequestIntervalMs: 60_000,
+      });
+      createdClients.push(queuedHttp);
+
+      // Seed pacing timestamp so next request waits ~60s in runWithPacing
+      await queuedHttp.requestText({ url: 'https://allegrolokalnie.pl/oferty', domain: 'allegrolokalnie.pl' });
+      expect(queuedRequester).toHaveBeenCalledTimes(1);
+
+      const queuedProbePromise = performHealthCheck({
+        probeNetwork: true,
+        httpClient: queuedHttp,
+        authStorage: storage,
+      });
+
+      // Flush microtasks so authStorage.load() resolves and probeTimer + pacing sleep are registered
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(queuedHttp.getRateLimitStatus('allegrolokalnie.pl').queuedRequests).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+      const queuedReport = await queuedProbePromise;
+      expect(queuedReport.status).toBe('degraded');
+      expect(queuedReport.probeResult?.success).toBe(false);
+      expect(queuedReport.probeResult?.error).toMatch(/timed out/i);
+      expect(queuedRequester).toHaveBeenCalledTimes(1);
+      expect(queuedHttp.getRateLimitStatus('allegrolokalnie.pl').queuedRequests).toBe(0);
+
+      // Part B: In-flight request receives AbortSignal and observes signal.aborted === true on timeout
+      let observedSignal: AbortSignal | undefined;
+      let resolveInFlightStarted!: () => void;
+      const inFlightStarted = new Promise<void>((resolve) => {
+        resolveInFlightStarted = resolve;
+      });
+      const inFlightRequester = vi.fn<HttpRequester>().mockImplementation(
+        (opts) =>
+          new Promise(() => {
+            observedSignal = opts.signal as AbortSignal | undefined;
+            resolveInFlightStarted();
+          })
+      );
+      const inFlightHttp = new LokalnieHttpClient({
+        requester: inFlightRequester,
+        baseRetryDelayMs: 0,
+        minRequestIntervalMs: 0,
+      });
+      createdClients.push(inFlightHttp);
+
+      const inFlightPromise = performHealthCheck({
+        probeNetwork: true,
+        httpClient: inFlightHttp,
+        authStorage: storage,
+      });
+
+      await inFlightStarted;
+      expect(observedSignal).toBeDefined();
+      expect(observedSignal?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+      const inFlightReport = await inFlightPromise;
+      expect(inFlightReport.status).toBe('degraded');
+      expect(observedSignal?.aborted).toBe(true);
+    } finally {
       vi.useRealTimers();
     }
   });

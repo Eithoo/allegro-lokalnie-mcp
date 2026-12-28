@@ -5,6 +5,8 @@
  * `toToolError()` handle failures uniformly across marketplaces.
  */
 
+import { redactSensitiveText, sanitizeLogText } from '../utils/redact.js';
+
 /**
  * Machine-readable error codes emitted across `allegro-lokalnie-mcp`.
  */
@@ -54,21 +56,11 @@ export interface LokalnieWafErrorDetails {
   readonly strikeCount?: number;
 }
 
-function redactErrorText(text: string): string {
-  return text
-    .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^/\s@]+)@/gi, '$1:***@')
-    .replace(/\b(set-cookie|cookie)\s*:\s*[^\r\n]+/gi, '$1: ***')
-    .replace(/(_ui_key=|wdctx=|_cmuid=)[^;\s"']+/gi, '$1***')
-    .replace(/"(_ui_key|wdctx|_cmuid)"\s*:\s*"[^"]*"/gi, '"$1":"***"')
-    .replace(/(x-csrf-token|csrf-token|_csrf_token)(["']?\s*[:=]\s*["']?)([^;\s"',}]+)/gi, '$1$2***')
-    .replace(/SFMyNTY\.[A-Za-z0-9_+=/.-]+/g, 'SFMyNTY.***');
-}
-
 function sanitizeUpstreamRetryAfter(value: string | undefined): string | undefined {
   if (value === undefined) {
     return undefined;
   }
-  const normalized = redactErrorText(value).replace(/[\r\n\t]+/g, ' ').trim();
+  const normalized = sanitizeLogText(value).trim();
   if (!normalized) {
     return undefined;
   }
@@ -82,7 +74,7 @@ function truncateResponseBody(body: string | undefined): string | undefined {
   if (body === undefined) {
     return undefined;
   }
-  const redacted = redactErrorText(body);
+  const redacted = redactSensitiveText(body);
   if (redacted.length <= MAX_ERROR_BODY_LENGTH) {
     return redacted;
   }
@@ -100,7 +92,7 @@ export class LokalnieError extends Error {
     code: LokalnieErrorCode | string = 'LOKALNIE_ERROR',
     options?: ErrorOptions
   ) {
-    super(redactErrorText(message), options);
+    super(redactSensitiveText(message), options);
     this.name = new.target.name;
     this.code = code;
     Object.setPrototypeOf(this, new.target.prototype);
@@ -137,7 +129,7 @@ export class LokalnieApiError extends LokalnieError {
   ) {
     super(message, 'LOKALNIE_API_ERROR', options);
     this.statusCode = statusCode;
-    this.url = redactErrorText(url);
+    this.url = redactSensitiveText(url);
     this.responseBody = truncateResponseBody(responseBody);
   }
 
@@ -184,8 +176,8 @@ export class LokalnieWafError extends LokalnieError {
     retryAfterMs?: number,
     meta?: LokalnieWafErrorDetails
   ) {
-    const safeUrl = redactErrorText(url);
-    const safeDetails = details !== undefined ? redactErrorText(details) : undefined;
+    const safeUrl = redactSensitiveText(url);
+    const safeDetails = details !== undefined ? redactSensitiveText(details) : undefined;
     super(
       `Request to ${safeUrl} was blocked by WAF / anti-bot protection (HTTP ${statusCode})${
         safeDetails ? `: ${safeDetails}` : ''

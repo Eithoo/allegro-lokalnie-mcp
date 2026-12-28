@@ -10,7 +10,7 @@ import { AuthManager } from '../../src/auth/manager.js';
 import { AuthStorage } from '../../src/auth/storage.js';
 import { AuctionsService } from '../../src/features/auctions.js';
 import { LokalnieHttpClient, type HttpRequester } from '../../src/http/client.js';
-import { LokalnieAuthError, LokalnieError, LokalnieWafError } from '../../src/http/errors.js';
+import { LokalnieApiError, LokalnieAuthError, LokalnieError, LokalnieWafError } from '../../src/http/errors.js';
 import { registerAuctionTools } from '../../src/tools/auctions.tools.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -429,5 +429,184 @@ describe('Milestone 4 — AuctionsService, Bidding Guardrails & Account Parsers'
         maxPages: 3,
       })
     ).rejects.toThrow(LokalnieWafError);
+  });
+
+  it('treats 302 -> /logowanie on /api/offers/biddings/{id} as LokalnieAuthError without WAF trip and disables redirects on placeBid PUT', async () => {
+    const authedOffer = await readFixture('oferta-auction-authed.html');
+    const biddingApiJson = await readFixture('api-bidding-active.json');
+    const kontoObs = await readFixture('konto-obserwowane.html');
+
+    let return302OnBiddingGet = true;
+    let return302OnPut = false;
+    const requestedUrls: string[] = [];
+    const seenPutConfigs: Array<Record<string, unknown>> = [];
+
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      requestedUrls.push(`${String(opts.method ?? 'GET')} ${url}`);
+      if (url.includes('/logowanie')) {
+        throw new Error('Must never follow 302 redirect to /logowanie');
+      }
+      if (url.includes('/konto/oferty/obserwowane')) {
+        return { statusCode: 200, headers: {}, body: kontoObs };
+      }
+      if (url.includes('/oferta/')) {
+        return { statusCode: 200, headers: {}, body: authedOffer };
+      }
+      if (url.includes('/api/offers/biddings/')) {
+        if (opts.method === 'PUT') {
+          seenPutConfigs.push(opts);
+          if (return302OnPut) {
+            return {
+              statusCode: 302,
+              headers: { location: 'https://allegrolokalnie.pl/logowanie' },
+              body: '',
+            };
+          }
+          return { statusCode: 200, headers: {}, body: JSON.stringify({ ok: true }) };
+        }
+        if (return302OnBiddingGet) {
+          return {
+            statusCode: 302,
+            headers: { location: 'https://allegrolokalnie.pl/logowanie' },
+            body: '',
+          };
+        }
+        return { statusCode: 200, headers: {}, body: biddingApiJson };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const nowMs = Date.parse('2026-11-29T14:00:00Z');
+    const { http, auth, service } = await createService(requester, nowMs);
+    const requestJsonSpy = vi.spyOn(http, 'requestJson');
+
+    await auth.completeLogin('_ui_key=SFMyNTY.valid.tok', 'allegrolokalnie.pl');
+
+    // 1. Authenticated getBiddingStatus receiving 302 -> /logowanie recovers via anonymous SSR fallback without tripping WAF
+    const fallbackStatus = await service.getBiddingStatus('acer-predator-gamingowy-od-1-zl');
+    expect(fallbackStatus.source).toBe('anonymous_ssr');
+    expect(http.getWafStatus('allegrolokalnie.pl').blocked).toBe(false);
+    expect(requestedUrls.some((entry) => entry.includes('/logowanie'))).toBe(false);
+    expect(requestJsonSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: expect.stringContaining('/api/offers/biddings/'),
+        followRedirect: false,
+        manualRedirects: false,
+      })
+    );
+
+    // 2. placeBid calls fetchBiddingStatusInternal(..., false) -> 302 throws LokalnieAuthError (and triggers withAuthRetry)
+    await expect(
+      service.placeBid({
+        listingId: 'acer-predator-gamingowy-od-1-zl',
+        maxPriceLimitPln: 50,
+      })
+    ).rejects.toThrow(LokalnieAuthError);
+    expect(http.getWafStatus('allegrolokalnie.pl').blocked).toBe(false);
+
+    // 3. When SessionRefreshProvider recovers the session on 302, getBiddingStatus upgrades to authenticated_api
+    const refreshMock = vi.fn(async () => {
+      return302OnBiddingGet = false;
+      return '_ui_key=SFMyNTY.refreshed.tok';
+    });
+    http.setSessionRefreshProvider({ refreshSession: refreshMock });
+
+    return302OnBiddingGet = true;
+    const recoveredStatus = await service.getBiddingStatus('acer-predator-gamingowy-od-1-zl');
+    expect(refreshMock).toHaveBeenCalledWith({
+      domain: 'allegrolokalnie.pl',
+      reason: 'revoked',
+    });
+    expect(recoveredStatus.source).toBe('authenticated_api');
+    expect(http.getWafStatus('allegrolokalnie.pl').blocked).toBe(false);
+
+    // 4. placeBid PUT passes followRedirect: false & manualRedirects: false and never follows 302
+    process.env.LOKALNIE_ALLOW_LIVE_BIDDING = 'true';
+    return302OnPut = true;
+    requestJsonSpy.mockClear();
+
+    await expect(
+      service.placeBid({
+        listingId: 'acer-predator-gamingowy-od-1-zl',
+        maxPriceLimitPln: 50,
+        dryRun: false,
+      })
+    ).rejects.toThrow(LokalnieApiError);
+
+    expect(seenPutConfigs).toHaveLength(1);
+    expect(seenPutConfigs[0]?.followRedirect).toBe(false);
+    expect(requestedUrls.some((entry) => entry.includes('/logowanie'))).toBe(false);
+    expect(requestJsonSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: 'PUT',
+        followRedirect: false,
+        manualRedirects: false,
+      })
+    );
+    expect(http.getWafStatus('allegrolokalnie.pl').blocked).toBe(false);
+
+    // 5. 307 and 308 redirects behave identically to 302 on getBiddingStatus & placeBid PUT
+    for (const redirStatus of [307, 308] as const) {
+      http.setSessionRefreshProvider(undefined);
+      return302OnBiddingGet = false;
+      return302OnPut = false;
+      const statusOverrideRequester: HttpRequester = async (opts) => {
+        const url = String(opts.url);
+        if (url.includes('/logowanie')) {
+          throw new Error(`Must never follow ${redirStatus} redirect`);
+        }
+        if (url.includes('/konto/oferty/obserwowane')) {
+          return { statusCode: 200, headers: {}, body: kontoObs };
+        }
+        if (url.includes('/oferta/')) {
+          return { statusCode: 200, headers: {}, body: authedOffer };
+        }
+        if (url.includes('/api/offers/biddings/')) {
+          if (opts.method === 'PUT') {
+            return {
+              statusCode: redirStatus,
+              headers: { location: 'https://allegrolokalnie.pl/logowanie' },
+              body: '',
+            };
+          }
+          if (return302OnBiddingGet) {
+            return {
+              statusCode: redirStatus,
+              headers: { location: 'https://allegrolokalnie.pl/logowanie' },
+              body: '',
+            };
+          }
+          const parsed = JSON.parse(biddingApiJson) as Record<string, unknown>;
+          parsed.leader_id = 'other-leader';
+          return { statusCode: 200, headers: {}, body: JSON.stringify(parsed) };
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      };
+
+      const {
+        http: rHttp,
+        auth: rAuth,
+        service: rService,
+      } = await createService(statusOverrideRequester, nowMs);
+      await rAuth.completeLogin('_ui_key=SFMyNTY.valid.tok', 'allegrolokalnie.pl');
+
+      return302OnBiddingGet = true;
+      const ssr = await rService.getBiddingStatus('acer-predator-gamingowy-od-1-zl');
+      expect(ssr.source).toBe('anonymous_ssr');
+      await expect(
+        rService.placeBid({ listingId: 'acer-predator-gamingowy-od-1-zl', maxPriceLimitPln: 50 })
+      ).rejects.toThrow(LokalnieAuthError);
+
+      return302OnBiddingGet = false;
+      await expect(
+        rService.placeBid({
+          listingId: 'acer-predator-gamingowy-od-1-zl',
+          maxPriceLimitPln: 50,
+          dryRun: false,
+        })
+      ).rejects.toMatchObject({ statusCode: redirStatus });
+      expect(rHttp.getWafStatus('allegrolokalnie.pl').blocked).toBe(false);
+    }
   });
 });

@@ -138,6 +138,8 @@ export class FavoritesService {
           url: `https://${resolved.domain}/mobile_api`,
           method: 'POST',
           domain: resolved.domain,
+          followRedirect: false,
+          manualRedirects: false,
           json: {
             operationName: 'setFollowing',
             query: SET_FOLLOWING_MUTATION,
@@ -164,9 +166,15 @@ export class FavoritesService {
         if (error instanceof LokalnieWafError || error instanceof LokalnieAuthError) {
           throw error;
         }
-        if (error instanceof LokalnieApiError && (error.statusCode === 401 || error.statusCode === 403)) {
+        if (
+          error instanceof LokalnieApiError &&
+          (error.statusCode === 401 ||
+            error.statusCode === 403 ||
+            (error.statusCode >= 300 && error.statusCode < 400))
+        ) {
           throw new LokalnieAuthError(
-            `Authentication failed while updating watchlist via /mobile_api (HTTP ${error.statusCode}).`
+            `Authentication failed while updating watchlist via /mobile_api (HTTP ${error.statusCode}).`,
+            { cause: error }
           );
         }
         // Fall through to verified REST endpoint fallback on non-auth/non-WAF failure
@@ -177,6 +185,8 @@ export class FavoritesService {
           url: `https://${resolved.domain}/api/offers/${resolved.offerId}/follow`,
           method: 'PUT',
           domain: resolved.domain,
+          followRedirect: false,
+          manualRedirects: false,
           json: { state },
           headers: {
             'X-CSRF-Token': csrfToken,
@@ -191,9 +201,15 @@ export class FavoritesService {
           favorited: typeof restRes?.state === 'boolean' ? restRes.state : state,
         };
       } catch (error) {
-        if (error instanceof LokalnieApiError && (error.statusCode === 401 || error.statusCode === 403)) {
+        if (
+          error instanceof LokalnieApiError &&
+          (error.statusCode === 401 ||
+            error.statusCode === 403 ||
+            (error.statusCode >= 300 && error.statusCode < 400))
+        ) {
           throw new LokalnieAuthError(
-            `Authentication failed while updating watchlist via REST fallback (HTTP ${error.statusCode}).`
+            `Authentication failed while updating watchlist via REST fallback (HTTP ${error.statusCode}).`,
+            { cause: error }
           );
         }
         throw error;
@@ -265,6 +281,8 @@ export class FavoritesService {
           url: `https://${domain}/mobile_api`,
           method: 'POST',
           domain,
+          followRedirect: false,
+          manualRedirects: false,
           json: {
             operationName: 'unfollowSearch',
             query: UNFOLLOW_SEARCH_MUTATION,
@@ -276,9 +294,15 @@ export class FavoritesService {
           },
         });
       } catch (error) {
-        if (error instanceof LokalnieApiError && (error.statusCode === 401 || error.statusCode === 403)) {
+        if (
+          error instanceof LokalnieApiError &&
+          (error.statusCode === 401 ||
+            error.statusCode === 403 ||
+            (error.statusCode >= 300 && error.statusCode < 400))
+        ) {
           throw new LokalnieAuthError(
-            `Authentication failed while removing saved search via /mobile_api (HTTP ${error.statusCode}).`
+            `Authentication failed while removing saved search via /mobile_api (HTTP ${error.statusCode}).`,
+            { cause: error }
           );
         }
         throw error;

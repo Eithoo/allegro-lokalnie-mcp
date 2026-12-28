@@ -240,9 +240,34 @@ describe('Code Quality, LruCache & Edge-Case Guards', () => {
         code: 'LOKALNIE_WAF_BLOCKED',
         retryAfterMs: 300_000,
       });
+
+      const unexpectedErrResult = toToolError(
+        new Error(
+          'Unexpected failure via http://user:proxySecret99@127.0.0.1:8080/cb?code=oauthSecret123 ' +
+            'with _ui_key=sessionCookieVal SFMyNTY.sessionPayload.sig Authorization: Bearer eyJabcd.eyJefgh.ijkl ' +
+            'X-CSRF-Token: csrfSecretValue'
+        )
+      );
+      expect(unexpectedErrResult.isError).toBe(true);
+      const unexpectedPayload = JSON.parse(unexpectedErrResult.content[0].text) as {
+        code: string;
+        message: string;
+      };
+      expect(unexpectedPayload.code).toBe('UNKNOWN_ERROR');
+      expect(unexpectedPayload.message).not.toContain('proxySecret99');
+      expect(unexpectedPayload.message).not.toContain('oauthSecret123');
+      expect(unexpectedPayload.message).not.toContain('sessionCookieVal');
+      expect(unexpectedPayload.message).not.toContain('sessionPayload');
+      expect(unexpectedPayload.message).not.toContain('eyJabcd');
+      expect(unexpectedPayload.message).not.toContain('csrfSecretValue');
+      expect(unexpectedPayload.message).toContain('http://user:***@127.0.0.1:8080/cb?code=***');
+      expect(unexpectedPayload.message).toContain('_ui_key=***');
+      expect(unexpectedPayload.message).toContain('SFMyNTY.***');
+      expect(unexpectedPayload.message).toContain('Authorization: ***');
+      expect(unexpectedPayload.message).toContain('X-CSRF-Token: ***');
     });
 
-    it('handles circular logger metadata and redacts session cookies on stderr', () => {
+    it('handles circular logger metadata, strips ANSI & control chars, and redacts secrets on stderr', () => {
       const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
       const prevLevel = process.env.LOKALNIE_LOG_LEVEL;
       process.env.LOKALNIE_LOG_LEVEL = 'debug';
@@ -251,9 +276,28 @@ describe('Code Quality, LruCache & Edge-Case Guards', () => {
         circular.self = circular;
         expect(() => logger.debug('Auth debug', circular)).not.toThrow();
         logger.info('Proxy http://u:secretpass@127.0.0.1:8080 _ui_key=SFMyNTY.token.sig');
-        const logged = stderrSpy.mock.calls.map((c) => String(c[0])).join('');
+        logger.warn(
+          '\u001b[31mCookie: _ui_key=secretCookieVal\r\nFAKE_LOG_LINE\u001b]0;spoofTitle\u0007\u001bM\tAuthorization: Bearer secretBearerTok\u007f',
+          { nested: 'line1\nline2\u001b[32m X-CSRF-Token: metaCsrfSecret' }
+        );
+        const lines = stderrSpy.mock.calls.map((c) => String(c[0]));
+        const logged = lines.join('');
         expect(logged).not.toContain('secretpass');
         expect(logged).not.toContain('token.sig');
+        expect(logged).not.toContain('secretCookieVal');
+        expect(logged).not.toContain('secretBearerTok');
+        expect(logged).not.toContain('metaCsrfSecret');
+        expect(logged).not.toContain('spoofTitle');
+        expect(logged).not.toMatch(/\u001b/);
+        expect(logged).not.toMatch(/[\r\t\u0000-\u0008\u000b-\u001f\u007f]/);
+
+        // Every writeStderr call emits strictly one newline-terminated line
+        for (const call of lines) {
+          expect(call.endsWith('\n')).toBe(true);
+          expect(call.slice(0, -1)).not.toContain('\n');
+        }
+        expect(logged).toContain('FAKE_LOG_LINE');
+        expect(logged).toContain('Cookie: ***');
       } finally {
         stderrSpy.mockRestore();
         process.env.LOKALNIE_LOG_LEVEL = prevLevel;
@@ -304,7 +348,7 @@ describe('Code Quality, LruCache & Edge-Case Guards', () => {
       expect(unjustified).toEqual([]);
     });
 
-    it('maintains a strictly acyclic dependency graph for leaf modules (version & config/*)', async () => {
+    it('maintains a strictly acyclic dependency graph for leaf modules (version, redact & config/*)', async () => {
       const leafFiles = [
         path.join(ROOT_DIR, 'src', 'version.ts'),
         ...(await collectFiles(path.join(ROOT_DIR, 'src', 'config'), '.ts')),
@@ -315,6 +359,37 @@ describe('Code Quality, LruCache & Edge-Case Guards', () => {
           /from\s+['"]\.\.\/(?:server|tools|adapters|features|auth|parsers|http\/(?:client|cookie-jar))/
         );
       }
+
+      const redactPath = path.join(ROOT_DIR, 'src', 'utils', 'redact.ts');
+      const redactContent = await fs.readFile(redactPath, 'utf-8');
+      const redactAst = ts.createSourceFile(
+        redactPath,
+        redactContent,
+        ts.ScriptTarget.Latest,
+        true,
+        ts.ScriptKind.TS
+      );
+      const importSpecifiers: string[] = [];
+      const visit = (node: ts.Node): void => {
+        if (
+          (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+          node.moduleSpecifier &&
+          ts.isStringLiteral(node.moduleSpecifier)
+        ) {
+          importSpecifiers.push(node.moduleSpecifier.text);
+        } else if (
+          ts.isCallExpression(node) &&
+          (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+            (ts.isIdentifier(node.expression) && node.expression.text === 'require')) &&
+          node.arguments[0] &&
+          ts.isStringLiteral(node.arguments[0])
+        ) {
+          importSpecifiers.push(node.arguments[0].text);
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(redactAst);
+      expect(importSpecifiers.filter((spec) => spec.startsWith('.'))).toEqual([]);
     });
   });
 });

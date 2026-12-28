@@ -12,8 +12,8 @@ import type {
   SessionRefreshResult,
 } from '../http/client.js';
 import { LokalnieAuthError } from '../http/errors.js';
-import { redactSensitiveText } from '../utils/formatters.js';
 import { logger } from '../utils/logger.js';
+import { redactSensitiveText } from '../utils/redact.js';
 
 const execFileAsync = promisify(execFile);
 

@@ -1,10 +1,17 @@
+import crypto from 'node:crypto';
+import https from 'node:https';
+import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_MAX_REQUESTS_PER_MINUTE,
   DEFAULT_MIN_REQUEST_INTERVAL_MS,
   DEFAULT_WAF_COOLDOWN_MS,
   DEFAULT_WAF_COOLDOWN_STEPS_MS,
+  HOST_PACING_IDLE_TTL_MS,
   LokalnieHttpClient,
+  MAX_HOST_PACING_ENTRIES,
+  MAX_HTTP_TIMEOUT_MS,
+  MIN_HTTP_TIMEOUT_MS,
   detectWafChallenge,
   isWafChallengeResponse,
   validateImageUrl,
@@ -13,6 +20,108 @@ import {
 } from '../../src/http/client.js';
 import { LokalnieCookieJar, parseCookieString } from '../../src/http/cookie-jar.js';
 import { LokalnieApiError, LokalnieError, LokalnieWafError } from '../../src/http/errors.js';
+
+function encodeDerLength(len: number): Buffer {
+  if (len < 0x80) {
+    return Buffer.from([len]);
+  }
+  const bytes: number[] = [];
+  let n = len;
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derWrap(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), encodeDerLength(content.length), content]);
+}
+
+function derSeq(items: Buffer[]): Buffer {
+  return derWrap(0x30, Buffer.concat(items));
+}
+
+function derSet(items: Buffer[]): Buffer {
+  return derWrap(0x31, Buffer.concat(items));
+}
+
+function derInt(value: Buffer): Buffer {
+  const normalized = value[0]! & 0x80 ? Buffer.concat([Buffer.from([0x00]), value]) : value;
+  return derWrap(0x02, normalized);
+}
+
+function derOid(arcs: number[]): Buffer {
+  const out: number[] = [40 * arcs[0]! + arcs[1]!];
+  for (let i = 2; i < arcs.length; i++) {
+    let v = arcs[i]!;
+    const encoded: number[] = [v & 0x7f];
+    v >>= 7;
+    while (v > 0) {
+      encoded.unshift((v & 0x7f) | 0x80);
+      v >>= 7;
+    }
+    out.push(...encoded);
+  }
+  return derWrap(0x06, Buffer.from(out));
+}
+
+function derUtcTime(date: Date): Buffer {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const yy = pad(date.getUTCFullYear() % 100);
+  const mm = pad(date.getUTCMonth() + 1);
+  const dd = pad(date.getUTCDate());
+  const hh = pad(date.getUTCHours());
+  const mi = pad(date.getUTCMinutes());
+  const ss = pad(date.getUTCSeconds());
+  return derWrap(0x17, Buffer.from(`${yy}${mm}${dd}${hh}${mi}${ss}Z`, 'ascii'));
+}
+
+function createSelfSignedLocalhostCert(): { key: string; cert: string } {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const sigAlg = derSeq([derOid([1, 2, 840, 113549, 1, 1, 11]), Buffer.from([0x05, 0x00])]);
+  const commonName = derSeq([
+    derSet([derSeq([derOid([2, 5, 4, 3]), derWrap(0x0c, Buffer.from('localhost', 'utf8'))])]),
+  ]);
+  const now = Date.now();
+  const validity = derSeq([
+    derUtcTime(new Date(now - 3_600_000)),
+    derUtcTime(new Date(now + 365 * 24 * 3_600_000)),
+  ]);
+  const spki = publicKey.export({ type: 'spki', format: 'der' });
+  const basicConstraints = derSeq([
+    derOid([2, 5, 29, 19]),
+    Buffer.from([0x01, 0x01, 0xff]),
+    derWrap(0x04, derSeq([Buffer.from([0x01, 0x01, 0xff])])),
+  ]);
+  const san = derSeq([
+    derOid([2, 5, 29, 17]),
+    derWrap(
+      0x04,
+      derSeq([
+        derWrap(0x82, Buffer.from('localhost', 'ascii')),
+        derWrap(0x87, Buffer.from([127, 0, 0, 1])),
+      ])
+    ),
+  ]);
+  const tbs = derSeq([
+    derWrap(0xa0, derInt(Buffer.from([2]))),
+    derInt(Buffer.from([1])),
+    sigAlg,
+    commonName,
+    validity,
+    commonName,
+    spki,
+    derWrap(0xa3, derSeq([basicConstraints, san])),
+  ]);
+  const signature = crypto.sign('sha256', tbs, privateKey);
+  const certDer = derSeq([tbs, sigAlg, derWrap(0x03, Buffer.concat([Buffer.from([0]), signature]))]);
+  const certB64 = certDer.toString('base64').match(/.{1,64}/g)?.join('\n') ?? '';
+  return {
+    key: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    cert: `-----BEGIN CERTIFICATE-----\n${certB64}\n-----END CERTIFICATE-----\n`,
+  };
+}
 
 describe('Milestone 2 — CookieJar & LokalnieHttpClient', () => {
   const createdClients: LokalnieHttpClient[] = [];
@@ -30,6 +139,7 @@ describe('Milestone 2 — CookieJar & LokalnieHttpClient', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    delete process.env.LOKALNIE_HTTP_TIMEOUT_MS;
     delete process.env.LOKALNIE_MIN_REQUEST_INTERVAL_MS;
     delete process.env.LOKALNIE_MAX_REQUESTS_PER_MINUTE;
     delete process.env.LOKALNIE_WAF_COOLDOWN_MS;
@@ -280,6 +390,7 @@ describe('Milestone 2 — CookieJar & LokalnieHttpClient', () => {
       const res = await client.requestText({
         url: 'https://allegrolokalnie.pl/start-logout',
         followRedirect: false,
+        manualRedirects: true,
       });
 
       expect(res.statusCode).toBe(200);
@@ -965,6 +1076,754 @@ describe('Milestone 2 — CookieJar & LokalnieHttpClient', () => {
       expect(thirdRes.ok).toBe(true);
       expect(thirdCallTimes).toHaveLength(1);
       expect(thirdCallTimes[0]! - startMs).toBe(12_000);
+    });
+  });
+
+  describe('PR A1 Hardening (S1–S5 & Redirect Hardening)', () => {
+    it('S2: enforces TLS verification by default against self-signed HTTPS servers and allows explicit opt-out', async () => {
+      const { key, cert } = createSelfSignedLocalhostCert();
+      const server = https.createServer({ key, cert }, (_req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"tls":"ok"}');
+      });
+
+      await new Promise<void>((resolve) => {
+        server.listen(0, '127.0.0.1', () => resolve());
+      });
+
+      try {
+        const port = (server.address() as AddressInfo).port;
+        const targetUrl = `https://127.0.0.1:${port}/health`;
+
+        const strictClient = createClient({
+          maxRetries: 0,
+          minRequestIntervalMs: 0,
+        });
+        await expect(strictClient.requestJson({ url: targetUrl })).rejects.toThrow();
+
+        const permissiveClient = createClient({
+          maxRetries: 0,
+          minRequestIntervalMs: 0,
+          rejectUnauthorized: false,
+        });
+        const ok = await permissiveClient.requestJson<{ tls: string }>({ url: targetUrl });
+        expect(ok).toEqual({ tls: 'ok' });
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+
+    it('S3: sends realistic GET, JSON, mutation, and CDN headers with case-insensitive overrides', async () => {
+      const seenHeaders: Array<Record<string, string> | undefined> = [];
+      const req = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+        seenHeaders.push(opts.headers as Record<string, string> | undefined);
+        const isImg = String(opts.url).includes('allegroimg.com');
+        return {
+          statusCode: 200,
+          headers: { 'content-type': isImg ? 'image/jpeg' : 'application/json' },
+          body: isImg ? '' : '{"ok":true}',
+          rawBody: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+        };
+      });
+
+      const client = createClient({ requester: req });
+
+      // 1. SSR GET omits default Accept and Origin, keeps Referer & Accept-Language
+      await client.requestText({ url: 'https://allegrolokalnie.pl/oferty', method: 'GET' });
+      expect(seenHeaders[0]?.Accept).toBeUndefined();
+      expect(seenHeaders[0]?.accept).toBeUndefined();
+      expect(seenHeaders[0]?.Origin).toBeUndefined();
+      expect(seenHeaders[0]?.origin).toBeUndefined();
+      expect(seenHeaders[0]?.Referer).toBe('https://allegrolokalnie.pl/');
+      expect(seenHeaders[0]?.['Accept-Language']).toBe('pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7');
+
+      // 2. JSON GET includes Accept: application/json..., omits Origin, keeps Referer
+      await client.requestJson({ url: 'https://allegrolokalnie.pl/api/similar_offers', method: 'GET' });
+      expect(seenHeaders[1]?.Accept).toBe('application/json, text/plain, */*');
+      expect(seenHeaders[1]?.Origin).toBeUndefined();
+      expect(seenHeaders[1]?.Referer).toBe('https://allegrolokalnie.pl/');
+
+      // 3. PUT mutation includes Origin & Referer
+      await client.requestJson({
+        url: 'https://allegrolokalnie.pl/api/offers/biddings/1',
+        method: 'PUT',
+        json: { price_cents: 1000 },
+      });
+      expect(seenHeaders[2]?.Origin).toBe('https://allegrolokalnie.pl');
+      expect(seenHeaders[2]?.Referer).toBe('https://allegrolokalnie.pl/');
+
+      // 4. CDN image fetch omits Origin and Referer
+      await client.fetchImageAsBase64('https://a.allegroimg.com/original/pic.jpg');
+      expect(seenHeaders[3]?.Origin).toBeUndefined();
+      expect(seenHeaders[3]?.Referer).toBeUndefined();
+      expect(seenHeaders[3]?.Accept).toContain('image/jpeg');
+
+      // 5. Case-insensitive caller overrides do not create duplicate cased keys
+      await client.requestJson({
+        url: 'https://allegrolokalnie.pl/api/test',
+        method: 'POST',
+        json: { a: 1 },
+        headers: {
+          accept: 'application/vnd.custom+json',
+          origin: 'https://custom.origin.test',
+          referer: 'https://custom.referer.test/',
+          'accept-language': 'en-US',
+          'content-type': 'application/merge-patch+json',
+        },
+      });
+      expect(seenHeaders[4]?.accept).toBe('application/vnd.custom+json');
+      expect(seenHeaders[4]?.Accept).toBeUndefined();
+      expect(seenHeaders[4]?.origin).toBe('https://custom.origin.test');
+      expect(seenHeaders[4]?.Origin).toBeUndefined();
+      expect(seenHeaders[4]?.referer).toBe('https://custom.referer.test/');
+      expect(seenHeaders[4]?.Referer).toBeUndefined();
+      expect(seenHeaders[4]?.['accept-language']).toBe('en-US');
+      expect(seenHeaders[4]?.['Accept-Language']).toBeUndefined();
+      expect(seenHeaders[4]?.['content-type']).toBe('application/merge-patch+json');
+      expect(seenHeaders[4]?.['Content-Type']).toBeUndefined();
+    });
+
+    it('S1: isolates CDN 403 WAF challenges via skipWafBreakerTrip without tripping allegrolokalnie.pl', async () => {
+      const req = vi
+        .fn<HttpRequester>()
+        .mockResolvedValueOnce({
+          statusCode: 403,
+          headers: { 'content-type': 'text/html' },
+          body: '<html><title>Access Denied</title></html>',
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: { 'content-type': 'text/html' },
+          body: '<html><body>Clean SSR</body></html>',
+        });
+
+      const client = createClient({ requester: req });
+
+      await expect(
+        client.fetchImageAsBase64('https://a.allegroimg.com/original/blocked.jpg')
+      ).rejects.toThrow(LokalnieWafError);
+
+      expect(client.getWafStatus('allegrolokalnie.pl')).toEqual({
+        domain: 'allegrolokalnie.pl',
+        blocked: false,
+      });
+
+      const ssr = await client.requestText({ url: 'https://allegrolokalnie.pl/oferty' });
+      expect(ssr.statusCode).toBe(200);
+      expect(req).toHaveBeenCalledTimes(2);
+    });
+
+    it('S1: cancels active sleep timers cleanly on destroy() with LOKALNIE_HTTP_DESTROYED', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-28T00:00:00Z'));
+
+      const req = vi.fn<HttpRequester>().mockResolvedValue({
+        statusCode: 503,
+        headers: { 'retry-after': '10' },
+        body: 'busy',
+      });
+      const client = new LokalnieHttpClient({
+        requester: req,
+        maxRetries: 2,
+        baseRetryDelayMs: 1_000,
+        minRequestIntervalMs: 0,
+      });
+      createdClients.push(client);
+
+      const pending = client
+        .requestText({ url: 'https://allegrolokalnie.pl/oferty' })
+        .catch((err) => err as unknown);
+
+      await vi.advanceTimersByTimeAsync(0);
+      client.destroy();
+
+      const err = await pending;
+      expect(err).toBeInstanceOf(LokalnieError);
+      expect((err as LokalnieError).code).toBe('LOKALNIE_HTTP_DESTROYED');
+      expect(req).toHaveBeenCalledTimes(1);
+    });
+
+    it('S1: clamps LOKALNIE_HTTP_TIMEOUT_MS to [1_000, 120_000] with warnings and respects explicit override', async () => {
+      const seenTimeouts: number[] = [];
+      const req = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+        seenTimeouts.push((opts.timeout as { request: number }).request);
+        return { statusCode: 200, headers: {}, body: 'ok' };
+      });
+      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+      process.env.LOKALNIE_HTTP_TIMEOUT_MS = '250';
+      const lowClient = createClient({ requester: req });
+      await lowClient.requestText({ url: 'https://allegrolokalnie.pl/oferty' });
+      expect(seenTimeouts[0]).toBe(MIN_HTTP_TIMEOUT_MS);
+      expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining('clamping to 1000ms'));
+
+      stderrSpy.mockClear();
+      process.env.LOKALNIE_HTTP_TIMEOUT_MS = '999999';
+      const highClient = createClient({ requester: req });
+      await highClient.requestText({ url: 'https://allegrolokalnie.pl/oferty' });
+      expect(seenTimeouts[1]).toBe(MAX_HTTP_TIMEOUT_MS);
+      expect(stderrSpy).toHaveBeenCalledWith(expect.stringContaining('clamping to 120000ms'));
+
+      stderrSpy.mockClear();
+      process.env.LOKALNIE_HTTP_TIMEOUT_MS = 'not-a-number';
+      const invalidClient = createClient({ requester: req });
+      await invalidClient.requestText({ url: 'https://allegrolokalnie.pl/oferty' });
+      expect(seenTimeouts[2]).toBe(15_000);
+      expect(stderrSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Ignoring invalid LOKALNIE_HTTP_TIMEOUT_MS')
+      );
+
+      process.env.LOKALNIE_HTTP_TIMEOUT_MS = '250';
+      const overrideClient = createClient({ requester: req, timeoutMs: 42_000 });
+      await overrideClient.requestText({ url: 'https://allegrolokalnie.pl/oferty' });
+      expect(seenTimeouts[3]).toBe(42_000);
+    });
+
+    it('S4: aborts queued, sleeping, and retry requests cleanly via AbortSignal without leaking queuedRequests', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-28T00:00:00Z'));
+
+      // 1. Pre-aborted signal never invokes requester
+      const req = vi.fn<HttpRequester>().mockResolvedValue({
+        statusCode: 200,
+        headers: {},
+        body: 'ok',
+      });
+      const client = createClient({ requester: req, minRequestIntervalMs: 900 });
+      const preAborted = new AbortController();
+      preAborted.abort(new Error('pre-aborted'));
+      await expect(
+        client.requestText({
+          url: 'https://allegrolokalnie.pl/oferty',
+          signal: preAborted.signal,
+        })
+      ).rejects.toThrow('pre-aborted');
+      expect(req).toHaveBeenCalledTimes(0);
+      expect(client.getRateLimitStatus('allegrolokalnie.pl')).toMatchObject({
+        recentRequestsInWindow: 0,
+        queuedRequests: 0,
+      });
+
+      // 2. Abort while sleeping in serialized pacing queue (!requester invoked, queuedRequests -> 0)
+      await client.requestText({ url: 'https://allegrolokalnie.pl/oferty/1' });
+      const queuedCtrl = new AbortController();
+      const queuedPromise = client
+        .requestText({
+          url: 'https://allegrolokalnie.pl/oferty/2',
+          signal: queuedCtrl.signal,
+        })
+        .catch((err) => err as unknown);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.getRateLimitStatus('allegrolokalnie.pl').queuedRequests).toBe(1);
+
+      queuedCtrl.abort(new Error('cancelled while sleeping'));
+      const queuedErr = await queuedPromise;
+      expect((queuedErr as Error).message).toBe('cancelled while sleeping');
+      expect(req).toHaveBeenCalledTimes(1);
+      expect(client.getRateLimitStatus('allegrolokalnie.pl')).toMatchObject({
+        recentRequestsInWindow: 1,
+        queuedRequests: 0,
+      });
+
+      // 3. Abort during non-serialized 429 floor sleep (!needsSerialization)
+      const nonSerReq = vi
+        .fn<HttpRequester>()
+        .mockResolvedValueOnce({
+          statusCode: 429,
+          headers: { 'retry-after': '5' },
+          body: '{"error":"slow down"}',
+        })
+        .mockResolvedValueOnce({ statusCode: 200, headers: {}, body: 'ok' });
+      const nonSerClient = createClient({
+        requester: nonSerReq,
+        maxRetries: 0,
+        minRequestIntervalMs: 0,
+      });
+      await expect(
+        nonSerClient.requestJson({ url: 'https://allegrolokalnie.pl/api/similar_offers' })
+      ).rejects.toThrow(LokalnieApiError);
+
+      const floorCtrl = new AbortController();
+      const floorPromise = nonSerClient
+        .requestJson({
+          url: 'https://allegrolokalnie.pl/api/similar_offers',
+          signal: floorCtrl.signal,
+        })
+        .catch((err) => err as unknown);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(nonSerClient.getRateLimitStatus('allegrolokalnie.pl').queuedRequests).toBe(1);
+      floorCtrl.abort(new Error('aborted floor wait'));
+      expect(((await floorPromise) as Error).message).toBe('aborted floor wait');
+      expect(nonSerReq).toHaveBeenCalledTimes(1);
+      expect(nonSerClient.getRateLimitStatus('allegrolokalnie.pl').queuedRequests).toBe(0);
+
+      // 4. Aborted request during transient TimeoutError does NOT retry
+      const retryCtrl = new AbortController();
+      const retryReq = vi.fn<HttpRequester>().mockImplementation(async () => {
+        const timeoutErr = Object.assign(new Error('The operation timed out'), {
+          name: 'TimeoutError',
+        });
+        retryCtrl.abort(new Error('caller aborted'));
+        throw timeoutErr;
+      });
+      const retryClient = createClient({
+        requester: retryReq,
+        maxRetries: 2,
+        minRequestIntervalMs: 0,
+      });
+      await expect(
+        retryClient.requestText({
+          url: 'https://allegrolokalnie.pl/oferty',
+          signal: retryCtrl.signal,
+        })
+      ).rejects.toThrow('caller aborted');
+      expect(retryReq).toHaveBeenCalledTimes(1);
+    });
+
+    it('S4: caps 429 pacing floor wait in both pacing paths, respects bypassWafCheck, and falls back on invalid timeoutMs', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-28T00:00:00Z'));
+
+      for (const minRequestIntervalMs of [0, 900]) {
+        const req = vi
+          .fn<HttpRequester>()
+          .mockResolvedValueOnce({
+            statusCode: 429,
+            headers: { 'retry-after': '45' },
+            body: '{"error":"rate limit"}',
+          })
+          .mockResolvedValueOnce({
+            statusCode: 200,
+            headers: {},
+            body: '{"ok":true}',
+          });
+
+        const client = createClient({
+          requester: req,
+          maxRetries: 0,
+          minRequestIntervalMs,
+          timeoutMs: 10_000,
+        });
+
+        await expect(
+          client.requestJson({ url: 'https://allegrolokalnie.pl/api/similar_offers' })
+        ).rejects.toThrow(LokalnieApiError);
+
+        // 45_000ms wait > min(10_000, 30_000) -> fast-fails immediately with 429
+        await expect(
+          client.requestJson({ url: 'https://allegrolokalnie.pl/api/similar_offers' })
+        ).rejects.toMatchObject({ statusCode: 429 });
+        expect(req).toHaveBeenCalledTimes(1);
+        expect(client.getRateLimitStatus('allegrolokalnie.pl')).toMatchObject({
+          recentRequestsInWindow: 1,
+          queuedRequests: 0,
+        });
+
+        // Invalid timeoutMs (<= 0 / NaN) falls back to client.timeoutMs (10_000ms) -> still fast-fails
+        await expect(
+          client.requestJson({
+            url: 'https://allegrolokalnie.pl/api/similar_offers',
+            timeoutMs: Number.NaN,
+          })
+        ).rejects.toMatchObject({ statusCode: 429 });
+        await expect(
+          client.requestJson({
+            url: 'https://allegrolokalnie.pl/api/similar_offers',
+            timeoutMs: -1,
+          })
+        ).rejects.toMatchObject({ statusCode: 429 });
+
+        // bypassWafCheck: true skips the 429 floor wait completely
+        const bypassPromise = client.requestJson<{ ok: boolean }>({
+          url: 'https://allegrolokalnie.pl/api/similar_offers',
+          bypassWafCheck: true,
+        });
+        await vi.advanceTimersByTimeAsync(1_250);
+        const bypassRes = await bypassPromise;
+        expect(bypassRes).toEqual({ ok: true });
+        expect(req).toHaveBeenCalledTimes(2);
+      }
+    });
+
+    it('S4: clears wafState only on 2xx responses and never on 3xx redirects', async () => {
+      const req = vi
+        .fn<HttpRequester>()
+        .mockResolvedValueOnce({
+          statusCode: 429,
+          headers: {},
+          body: 'allegrocaptcha',
+        })
+        .mockResolvedValueOnce({
+          statusCode: 302,
+          headers: { location: 'https://allegrolokalnie.pl/logowanie' },
+          body: '',
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {},
+          body: '<html>ok</html>',
+        });
+
+      const client = createClient({ requester: req });
+
+      await expect(
+        client.requestText({ url: 'https://allegrolokalnie.pl/oferty' })
+      ).rejects.toThrow(LokalnieWafError);
+      expect(client.getWafStatus('allegrolokalnie.pl').blocked).toBe(true);
+
+      // 302 with bypassWafCheck + allowRedirectResponse must NOT clear wafState
+      const redirRes = await client.requestText({
+        url: 'https://allegrolokalnie.pl/oferty',
+        followRedirect: false,
+        allowRedirectResponse: true,
+        bypassWafCheck: true,
+      });
+      expect(redirRes.statusCode).toBe(302);
+      expect(client.getWafStatus('allegrolokalnie.pl').blocked).toBe(true);
+
+      // Clean 200 with bypassWafCheck clears wafState
+      const okRes = await client.requestText({
+        url: 'https://allegrolokalnie.pl/oferty',
+        bypassWafCheck: true,
+      });
+      expect(okRes.statusCode).toBe(200);
+      expect(client.getWafStatus('allegrolokalnie.pl')).toEqual({
+        domain: 'allegrolokalnie.pl',
+        blocked: false,
+      });
+    });
+
+    it('S5: bounds hostPacing Map size, evicts idle entries without evicting queued hosts, and clears on destroy()', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-28T00:00:00Z'));
+
+      let releaseQueued!: (res: { statusCode: number; headers: Record<string, string>; body: string }) => void;
+      const req = vi.fn<HttpRequester>().mockImplementation((opts) => {
+        const url = String(opts.url);
+        if (url.includes('queued-host.allegrolokalnie.pl')) {
+          return new Promise((resolve) => {
+            releaseQueued = resolve;
+          });
+        }
+        return Promise.resolve({ statusCode: 200, headers: {}, body: 'ok' });
+      });
+
+      const client = new LokalnieHttpClient({
+        requester: req,
+        minRequestIntervalMs: 0,
+        maxRetries: 0,
+      });
+      createdClients.push(client);
+
+      // Hold 1 active queued host in hostPacing
+      const activePromise = client.requestText({
+        url: 'https://queued-host.allegrolokalnie.pl/item',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Populate MAX_HOST_PACING_ENTRIES + 10 idle hosts without advancing TTL -> evicts oldest idle hosts, never queued host
+      for (let i = 0; i < MAX_HOST_PACING_ENTRIES + 10; i++) {
+        await client.requestText({ url: `https://host-${i}.example.test/ok` });
+      }
+
+      const internalMap = (client as unknown as { hostPacing: Map<string, { queuedRequests: number }> })
+        .hostPacing;
+      expect(internalMap.size).toBe(MAX_HOST_PACING_ENTRIES);
+      expect(internalMap.get('queued-host.allegrolokalnie.pl')?.queuedRequests).toBe(1);
+      expect(internalMap.has('host-0.example.test')).toBe(false);
+      expect(internalMap.has(`host-${MAX_HOST_PACING_ENTRIES + 9}.example.test`)).toBe(true);
+
+      // Advance past HOST_PACING_IDLE_TTL_MS and add one more host -> prunes all idle hosts
+      await vi.advanceTimersByTimeAsync(HOST_PACING_IDLE_TTL_MS + 1);
+      await client.requestText({ url: 'https://fresh-host.example.test/ok' });
+      expect(internalMap.size).toBe(2); // queued-host + fresh-host
+      expect(internalMap.get('queued-host.allegrolokalnie.pl')?.queuedRequests).toBe(1);
+
+      releaseQueued({ statusCode: 200, headers: {}, body: 'done' });
+      await activePromise;
+
+      client.destroy();
+      expect(internalMap.size).toBe(0);
+    });
+
+    it('Redirects: decouples followRedirect: false from manualRedirects, strips cross-origin headers, and guards Set-Cookie ingestion', async () => {
+      // 1. followRedirect: false WITHOUT manualRedirects does NOT follow 302
+      const noManualReq = vi.fn<HttpRequester>().mockResolvedValueOnce({
+        statusCode: 302,
+        headers: { location: 'https://allegrolokalnie.pl/logowanie' },
+        body: '',
+      });
+      const client = createClient({ requester: noManualReq });
+
+      await expect(
+        client.requestText({
+          url: 'https://allegrolokalnie.pl/konto',
+          followRedirect: false,
+        })
+      ).rejects.toMatchObject({ statusCode: 302 });
+      expect(noManualReq).toHaveBeenCalledTimes(1);
+
+      noManualReq.mockResolvedValueOnce({
+        statusCode: 302,
+        headers: { location: 'https://allegrolokalnie.pl/logowanie' },
+        body: '',
+      });
+      const allowed302 = await client.requestText({
+        url: 'https://allegrolokalnie.pl/konto',
+        followRedirect: false,
+        allowRedirectResponse: true,
+      });
+      expect(allowed302.statusCode).toBe(302);
+      expect(noManualReq).toHaveBeenCalledTimes(2);
+
+      // 2. Cross-origin manual redirect strips sensitive headers and refuses off-domain Set-Cookie
+      const seenHopHeaders: Array<Record<string, string>> = [];
+      let hopCall = 0;
+      const crossOriginReq = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+        seenHopHeaders.push({ ...(opts.headers as Record<string, string>) });
+        hopCall += 1;
+        if (hopCall === 1) {
+          return {
+            statusCode: 302,
+            headers: {
+              location: 'https://cdn.other.example/redirected',
+              'set-cookie': '_cmuid=legit_hop0; Path=/',
+            },
+            body: '',
+          };
+        }
+        return {
+          statusCode: 200,
+          headers: {
+            'content-type': 'text/plain',
+            'set-cookie': '_ui_key=poisoned_off_domain; Path=/',
+          },
+          body: 'external ok',
+          url: 'https://cdn.other.example/redirected',
+        };
+      });
+
+      const redirectClient = createClient({ requester: crossOriginReq });
+      await redirectClient.getCookieJar().setCookies('allegrolokalnie.pl', {
+        _ui_key: 'SFMyNTY.original.secret',
+      });
+
+      const finalRes = await redirectClient.requestText({
+        url: 'https://allegrolokalnie.pl/external-jump',
+        method: 'POST',
+        manualRedirects: true,
+        headers: {
+          'x-csrf-token': 'csrf-secret',
+          authorization: 'Bearer secret-bearer',
+          'proxy-authorization': 'Basic secret-proxy',
+          'x-safe-header': 'keep-me',
+        },
+      });
+
+      expect(finalRes.statusCode).toBe(200);
+      expect(crossOriginReq).toHaveBeenCalledTimes(2);
+
+      // Hop 0 (allegrolokalnie.pl) had sensitive headers + CookieJar cookie
+      expect(seenHopHeaders[0]?.Cookie).toContain('_ui_key=SFMyNTY.original.secret');
+      expect(seenHopHeaders[0]?.['x-csrf-token']).toBe('csrf-secret');
+      expect(seenHopHeaders[0]?.authorization).toBe('Bearer secret-bearer');
+      expect(seenHopHeaders[0]?.['proxy-authorization']).toBe('Basic secret-proxy');
+      expect(seenHopHeaders[0]?.Origin).toBe('https://allegrolokalnie.pl');
+      expect(seenHopHeaders[0]?.Referer).toBe('https://allegrolokalnie.pl/');
+
+      // Hop 1 (cdn.other.example) must have ALL 6 sensitive headers stripped
+      expect(seenHopHeaders[1]?.Cookie).toBeUndefined();
+      expect(seenHopHeaders[1]?.cookie).toBeUndefined();
+      expect(seenHopHeaders[1]?.['x-csrf-token']).toBeUndefined();
+      expect(seenHopHeaders[1]?.authorization).toBeUndefined();
+      expect(seenHopHeaders[1]?.['proxy-authorization']).toBeUndefined();
+      expect(seenHopHeaders[1]?.Origin).toBeUndefined();
+      expect(seenHopHeaders[1]?.Referer).toBeUndefined();
+      expect(seenHopHeaders[1]?.['x-safe-header']).toBe('keep-me');
+
+      // On-domain hop 0 Set-Cookie was ingested, off-domain final Set-Cookie was rejected
+      expect(await redirectClient.getCookieJar().getCookie('allegrolokalnie.pl', '_cmuid')).toBe(
+        'legit_hop0'
+      );
+      expect(await redirectClient.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        'SFMyNTY.original.secret'
+      );
+    });
+
+    it('probes mid-sleep 429 overflow past maxPacingWaitMs, mid-retry AbortSignal, and multi-hop same->cross->same redirect header isolation', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-28T00:00:00Z'));
+
+      // 1. Mid-sleep 429 extending nextAllowedAt past maxPacingWaitMs fast-fails on wakeup
+      let resolveSlow429!: (res: {
+        statusCode: number;
+        headers: Record<string, string>;
+        body: string;
+      }) => void;
+      const floorReq = vi
+        .fn<HttpRequester>()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveSlow429 = resolve;
+            })
+        )
+        .mockResolvedValueOnce({
+          statusCode: 429,
+          headers: { 'retry-after': '4' },
+          body: '{"error":"short"}',
+        })
+        .mockResolvedValueOnce({
+          statusCode: 200,
+          headers: {},
+          body: '{"ok":true}',
+        });
+
+      const floorClient = createClient({
+        requester: floorReq,
+        maxRetries: 0,
+        minRequestIntervalMs: 0,
+        timeoutMs: 10_000,
+      });
+
+      const slowP = floorClient
+        .requestJson({ url: 'https://allegrolokalnie.pl/api/similar_offers' })
+        .catch((err) => err as unknown);
+      const fastP = floorClient
+        .requestJson({ url: 'https://allegrolokalnie.pl/api/similar_offers' })
+        .catch((err) => err as unknown);
+      expect(await fastP).toBeInstanceOf(LokalnieApiError);
+
+      // Enters sleep for 4s (< 10s cap)
+      const sleepingP = floorClient
+        .requestJson({ url: 'https://allegrolokalnie.pl/api/similar_offers' })
+        .catch((err) => err as unknown);
+
+      // At T + 2s, slow request extends nextAllowedAt by +25s -> exceeds 10s cap
+      await vi.advanceTimersByTimeAsync(2_000);
+      resolveSlow429({
+        statusCode: 429,
+        headers: { 'retry-after': '25' },
+        body: '{"error":"long"}',
+      });
+      expect(await slowP).toBeInstanceOf(LokalnieApiError);
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      const wakeupErr = await sleepingP;
+      expect(wakeupErr).toBeInstanceOf(LokalnieApiError);
+      expect((wakeupErr as LokalnieApiError).statusCode).toBe(429);
+      expect((wakeupErr as LokalnieApiError).message).toMatch(/exceeds 10000ms cap/);
+      expect(floorReq).toHaveBeenCalledTimes(2);
+      expect(floorClient.getRateLimitStatus('allegrolokalnie.pl')).toMatchObject({
+        recentRequestsInWindow: 2,
+        queuedRequests: 0,
+      });
+
+      // 2. AbortSignal aborted mid-retry backoff sleep stops immediately without attempt 2
+      const retryAbortCtrl = new AbortController();
+      const retryAbortReq = vi.fn<HttpRequester>().mockResolvedValue({
+        statusCode: 503,
+        headers: { 'retry-after': '5' },
+        body: 'unavailable',
+      });
+      const retryAbortClient = createClient({
+        requester: retryAbortReq,
+        maxRetries: 2,
+        baseRetryDelayMs: 1_000,
+        minRequestIntervalMs: 0,
+      });
+
+      const retryAbortPromise = retryAbortClient
+        .requestText({
+          url: 'https://allegrolokalnie.pl/oferty',
+          signal: retryAbortCtrl.signal,
+        })
+        .catch((err) => err as unknown);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(retryAbortReq).toHaveBeenCalledTimes(1);
+
+      retryAbortCtrl.abort(new Error('aborted mid-retry'));
+      const retryAbortErr = await retryAbortPromise;
+      expect((retryAbortErr as Error).message).toBe('aborted mid-retry');
+      expect(retryAbortReq).toHaveBeenCalledTimes(1);
+
+      // 3. Multi-hop manualRedirects: same-origin -> cross-origin -> back to same-origin -> same-origin
+      const bounceHeaders: Array<Record<string, string>> = [];
+      let bounceHop = 0;
+      const bounceReq = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+        bounceHeaders.push({ ...(opts.headers as Record<string, string>) });
+        bounceHop += 1;
+        if (bounceHop === 1) {
+          return {
+            statusCode: 302,
+            headers: {
+              location: 'https://cdn.other.example/bounce',
+              'set-cookie': '_cmuid=legit_hop0; Path=/',
+            },
+            body: '',
+          };
+        }
+        if (bounceHop === 2) {
+          return {
+            statusCode: 302,
+            headers: {
+              location: 'https://allegrolokalnie.pl/back',
+              'set-cookie': '_ui_key=evil_cross_origin; Path=/',
+            },
+            body: '',
+          };
+        }
+        if (bounceHop === 3) {
+          return {
+            statusCode: 302,
+            headers: { location: 'https://allegrolokalnie.pl/final' },
+            body: '',
+          };
+        }
+        return {
+          statusCode: 200,
+          headers: {},
+          body: 'ok',
+          url: 'https://allegrolokalnie.pl/final',
+        };
+      });
+
+      const bounceClient = createClient({ requester: bounceReq });
+      await bounceClient.getCookieJar().setCookies('allegrolokalnie.pl', {
+        _ui_key: 'SFMyNTY.trusted',
+      });
+
+      const bounceRes = await bounceClient.requestText({
+        url: 'https://allegrolokalnie.pl/start',
+        method: 'POST',
+        manualRedirects: true,
+        headers: {
+          'X-CSRF-Token': 'csrf-val',
+          Authorization: 'Bearer auth-val',
+          'Proxy-Authorization': 'Basic proxy-val',
+          'X-Safe': 'preserved',
+        },
+      });
+      expect(bounceRes.statusCode).toBe(200);
+      expect(bounceReq).toHaveBeenCalledTimes(4);
+
+      for (const hopHdrs of [bounceHeaders[1]!, bounceHeaders[2]!, bounceHeaders[3]!]) {
+        expect(hopHdrs['X-CSRF-Token']).toBeUndefined();
+        expect(hopHdrs.Authorization).toBeUndefined();
+        expect(hopHdrs['Proxy-Authorization']).toBeUndefined();
+        expect(hopHdrs.Origin).toBeUndefined();
+        expect(hopHdrs.Referer).toBeUndefined();
+        expect(hopHdrs['X-Safe']).toBe('preserved');
+      }
+      expect(bounceHeaders[1]!.Cookie).toBeUndefined();
+      expect(bounceHeaders[2]!.Cookie).toBeUndefined();
+      expect(await bounceClient.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBe(
+        'SFMyNTY.trusted'
+      );
+      expect(await bounceClient.getCookieJar().getCookie('allegrolokalnie.pl', '_cmuid')).toBe(
+        'legit_hop0'
+      );
     });
   });
 });

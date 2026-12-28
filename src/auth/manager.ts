@@ -21,10 +21,10 @@ import { LokalnieApiError, LokalnieAuthError, LokalnieWafError } from '../http/e
 import type { RawDataConfig } from '../types/api.js';
 import {
   decodeHtmlEntities,
-  redactSensitiveText,
   validateLokalnieHttpsUrl,
 } from '../utils/formatters.js';
 import { logger } from '../utils/logger.js';
+import { redactSensitiveText } from '../utils/redact.js';
 import { SessionAlertNotifier } from './alerts.js';
 import { ExecFileSessionRefreshProvider } from './refresh-providers.js';
 import { AuthStorage, DEFAULT_SESSION_TTL_MS, type StoredSession } from './storage.js';

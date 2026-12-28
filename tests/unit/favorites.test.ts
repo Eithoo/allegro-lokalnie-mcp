@@ -186,4 +186,174 @@ describe('Milestone 5 — FavoritesService & Saved Searches', () => {
       await server.close().catch(() => undefined);
     }
   });
+
+  it('treats 302 -> /logowanie as LokalnieAuthError in addFavorite, removeFavorite, and removeSavedSearch without PUT fallback or WAF trip', async () => {
+    const obsHtml = await readFixture('konto-obserwowane.html');
+    const offerId = '00000000-0000-0000-0000-000000000501';
+
+    let mode: 'gql_302' | 'rest_302' | 'unfollow_302' | 'recover_on_refresh' = 'gql_302';
+    let mobileApiCalls = 0;
+    let putFallbackCalls = 0;
+    let redirectFollowed = false;
+
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/logowanie')) {
+        redirectFollowed = true;
+        throw new Error('Must never follow 302 redirect to /logowanie');
+      }
+      if (url.includes('/konto/oferty/obserwowane')) {
+        return { statusCode: 200, headers: {}, body: obsHtml };
+      }
+      if (url.endsWith('/mobile_api')) {
+        mobileApiCalls += 1;
+        const body = JSON.parse(String(opts.body ?? '{}')) as { operationName?: string };
+        if (mode === 'gql_302' || (mode === 'unfollow_302' && body.operationName === 'unfollowSearch')) {
+          return {
+            statusCode: 302,
+            headers: { location: 'https://allegrolokalnie.pl/logowanie' },
+            body: '',
+          };
+        }
+        if (mode === 'rest_302') {
+          return {
+            statusCode: 200,
+            headers: {},
+            body: JSON.stringify({ errors: [{ message: 'fallback to rest' }] }),
+          };
+        }
+        if (mode === 'recover_on_refresh') {
+          if (mobileApiCalls === 1) {
+            return {
+              statusCode: 302,
+              headers: { location: 'https://allegrolokalnie.pl/logowanie' },
+              body: '',
+            };
+          }
+          return {
+            statusCode: 200,
+            headers: {},
+            body: JSON.stringify({ data: { setFollowing: { state: true } } }),
+          };
+        }
+      }
+      if (url.includes('/api/offers/') && url.endsWith('/follow')) {
+        putFallbackCalls += 1;
+        return {
+          statusCode: 302,
+          headers: { location: 'https://allegrolokalnie.pl/logowanie' },
+          body: '',
+        };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const { http, service, auth } = await createService(requester);
+    const requestJsonSpy = vi.spyOn(http, 'requestJson');
+    await auth.completeLogin('_ui_key=SFMyNTY.fav.tok', 'allegrolokalnie.pl');
+
+    // 1. addFavorite: /mobile_api 302 -> LokalnieAuthError, NO PUT fallback, NO redirect follow, NO WAF trip
+    mode = 'gql_302';
+    await expect(service.addFavorite(offerId)).rejects.toThrow(LokalnieAuthError);
+    expect(putFallbackCalls).toBe(0);
+    expect(redirectFollowed).toBe(false);
+    expect(http.getWafStatus('allegrolokalnie.pl').blocked).toBe(false);
+    expect(requestJsonSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: 'https://allegrolokalnie.pl/mobile_api',
+        followRedirect: false,
+        manualRedirects: false,
+      })
+    );
+
+    // 2. removeFavorite: /mobile_api error -> PUT /api/offers/{id}/follow 302 -> LokalnieAuthError
+    mode = 'rest_302';
+    await expect(service.removeFavorite(offerId)).rejects.toThrow(LokalnieAuthError);
+    expect(putFallbackCalls).toBe(1);
+    expect(redirectFollowed).toBe(false);
+    expect(http.getWafStatus('allegrolokalnie.pl').blocked).toBe(false);
+    expect(requestJsonSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: `https://allegrolokalnie.pl/api/offers/${offerId}/follow`,
+        method: 'PUT',
+        followRedirect: false,
+        manualRedirects: false,
+      })
+    );
+
+    // 3. removeSavedSearch: /mobile_api 302 -> LokalnieAuthError
+    mode = 'unfollow_302';
+    await expect(service.removeSavedSearch('saved-search-123')).rejects.toThrow(LokalnieAuthError);
+    expect(redirectFollowed).toBe(false);
+    expect(http.getWafStatus('allegrolokalnie.pl').blocked).toBe(false);
+
+    // 4. Recovery via SessionRefreshProvider when /mobile_api returns 302
+    mode = 'recover_on_refresh';
+    mobileApiCalls = 0;
+    const refreshMock = vi.fn(async () => '_ui_key=SFMyNTY.fav.refreshed.tok');
+    http.setSessionRefreshProvider({ refreshSession: refreshMock });
+
+    const recovered = await service.addFavorite(offerId);
+    expect(recovered.favorited).toBe(true);
+    expect(refreshMock).toHaveBeenCalledWith({
+      domain: 'allegrolokalnie.pl',
+      reason: 'revoked',
+    });
+    expect(mobileApiCalls).toBe(2);
+    expect(http.getWafStatus('allegrolokalnie.pl').blocked).toBe(false);
+
+    // 5. 307 and 308 redirects also convert to LokalnieAuthError without PUT fallback or WAF trip
+    http.setSessionRefreshProvider(undefined);
+    for (const redirStatus of [307, 308] as const) {
+      let restPutCalls = 0;
+      const redirReq: HttpRequester = async (opts) => {
+        const url = String(opts.url);
+        if (url.includes('/logowanie')) {
+          throw new Error(`Must never follow ${redirStatus} redirect`);
+        }
+        if (url.includes('/konto/oferty/obserwowane')) {
+          return { statusCode: 200, headers: {}, body: obsHtml };
+        }
+        if (url.endsWith('/mobile_api')) {
+          const body = JSON.parse(String(opts.body ?? '{}')) as {
+            operationName?: string;
+            variables?: { state?: boolean };
+          };
+          if (body.operationName === 'setFollowing' && body.variables?.state === false) {
+            return {
+              statusCode: 200,
+              headers: {},
+              body: JSON.stringify({ errors: [{ message: 'trigger rest fallback' }] }),
+            };
+          }
+          return {
+            statusCode: redirStatus,
+            headers: { location: 'https://allegrolokalnie.pl/logowanie' },
+            body: '',
+          };
+        }
+        if (url.includes('/api/offers/') && url.endsWith('/follow')) {
+          restPutCalls += 1;
+          return {
+            statusCode: redirStatus,
+            headers: { location: 'https://allegrolokalnie.pl/logowanie' },
+            body: '',
+          };
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      };
+
+      const { http: rHttp, service: rService, auth: rAuth } = await createService(redirReq);
+      await rAuth.completeLogin('_ui_key=SFMyNTY.fav.tok', 'allegrolokalnie.pl');
+
+      await expect(rService.addFavorite(offerId)).rejects.toThrow(LokalnieAuthError);
+      expect(restPutCalls).toBe(0);
+      await expect(rService.removeFavorite(offerId)).rejects.toThrow(LokalnieAuthError);
+      expect(restPutCalls).toBe(1);
+      await expect(rService.removeSavedSearch('saved-search-123')).rejects.toThrow(
+        LokalnieAuthError
+      );
+      expect(rHttp.getWafStatus('allegrolokalnie.pl').blocked).toBe(false);
+    }
+  });
 });

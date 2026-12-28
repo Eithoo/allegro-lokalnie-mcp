@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LokalnieAdapter } from '../../src/adapters/lokalnie.js';
+import { SessionAlertNotifier, validateAlertWebhookUrl } from '../../src/auth/alerts.js';
 import { AuthManager } from '../../src/auth/manager.js';
 import { AuthStorage } from '../../src/auth/storage.js';
 import { AuctionsService } from '../../src/features/auctions.js';
@@ -18,9 +19,9 @@ import { LokalnieApiError, LokalnieAuthError, LokalnieError } from '../../src/ht
 import {
   normalizeSellerHandle,
   parseListingIdOrUrl,
-  redactSensitiveText,
   validateLokalnieHttpsUrl,
 } from '../../src/utils/formatters.js';
+import { maskProxyUrl, redactSensitiveText, sanitizeLogText } from '../../src/utils/redact.js';
 
 describe('Milestone 7 — Security, SSRF, Redaction & Bidding Policy Hardening', () => {
   const originalEnv = { ...process.env };
@@ -154,5 +155,278 @@ describe('Milestone 7 — Security, SSRF, Redaction & Bidding Policy Hardening',
     await expect(
       auctions.placeBid({ listingId: 'test-offer', maxPriceLimitPln: 50, dryRun: false })
     ).rejects.toThrow(LokalnieAuthError);
+  });
+
+  it.each([
+    {
+      name: 'user:pass@host',
+      input: 'http://alice:s3cr3t@proxy.internal:8080',
+      expected: 'http://alice:***@proxy.internal:8080/',
+    },
+    {
+      name: 'username-only token',
+      input: 'http://token@proxy:8080',
+      expected: 'http://***@proxy:8080/',
+    },
+    {
+      name: 'password-only',
+      input: 'http://:secret@proxy:8080',
+      expected: 'http://:***@proxy:8080/',
+    },
+    {
+      name: 'malformed URL with user:pass and invalid host whitespace',
+      input: 'http://alice:secret@proxy host:8080',
+      expected: 'http://alice:***@proxy host:8080',
+    },
+    {
+      name: 'malformed URL with username-only token',
+      input: 'http://token@bad proxy:8080',
+      expected: 'http://***@bad proxy:8080',
+    },
+    {
+      name: 'malformed URL with password-only',
+      input: 'http://:secret@bad proxy:8080',
+      expected: 'http://:***@bad proxy:8080',
+    },
+    {
+      name: 'schemeless user:pass@host (non-scheme username)',
+      input: 'alice_user:secret@proxy.internal:8080',
+      expected: 'alice_user:***@proxy.internal:8080',
+    },
+    {
+      name: 'schemeless :pass@host',
+      input: ':secret@proxy.internal:8080',
+      expected: ':***@proxy.internal:8080',
+    },
+    {
+      name: 'schemeless token@host',
+      input: 'token@proxy.internal:8080',
+      expected: '***@proxy.internal:8080',
+    },
+  ])('maskProxyUrl masks $name', ({ input, expected }) => {
+    expect(maskProxyUrl(input)).toBe(expected);
+  });
+
+  it('redactSensitiveText redacts headers, JSON secrets, OAuth/JWT parity patterns, Allegro tokens, and decoded proxy credentials while preserving query emails', () => {
+    const rawHeaders = [
+      'Authorization: Bearer header-secret-token-123',
+      'Proxy-Authorization: Basic dXNlcjpwYXNzd29yZA==',
+      'Cookie: _ui_key=SFMyNTY.cookie.sig; wdctx=w1',
+      'Set-Cookie: _cmuid=cmuid-secret-1; Path=/; HttpOnly',
+      'Standalone Bearer standaloneToken1234 and Basic c2VjcmV0VG9rZW4=',
+    ].join('\n');
+    const redactedHeaders = redactSensitiveText(rawHeaders);
+    expect(redactedHeaders).toContain('Authorization: ***');
+    expect(redactedHeaders).toContain('Proxy-Authorization: ***');
+    expect(redactedHeaders).toContain('Cookie: ***');
+    expect(redactedHeaders).toContain('Set-Cookie: ***');
+    expect(redactedHeaders).toContain('Bearer ***');
+    expect(redactedHeaders).toContain('Basic ***');
+    expect(redactedHeaders).not.toContain('header-secret-token-123');
+    expect(redactedHeaders).not.toContain('dXNlcjpwYXNzd29yZA==');
+    expect(redactedHeaders).not.toContain('cookie.sig');
+    expect(redactedHeaders).not.toContain('cmuid-secret-1');
+    expect(redactedHeaders).not.toContain('standaloneToken1234');
+    expect(redactedHeaders).not.toContain('c2VjcmV0VG9rZW4=');
+
+    const jsonPayload = JSON.stringify({
+      cookie: '_ui_key=secret-cookie',
+      'set-cookie': '_cmuid=secret-set-cookie',
+      authorization: 'Bearer json-auth-secret',
+      'proxy-authorization': 'Basic json-proxy-secret',
+      _ui_key: 'ui-json-secret',
+      wdctx: 'wdctx-json-secret',
+      _cmuid: 'cmuid-json-secret',
+      _csrf_token: 'csrf-json-secret',
+      access_token: 'olx-at-1',
+      refresh_token: 'olx-rt-1',
+      id_token: 'olx-it-1',
+      client_secret: 'olx-cs-1',
+      code_verifier: 'olx-cv-1',
+      accessToken: 'olx-at-2',
+      refreshToken: 'olx-rt-2',
+    });
+    const redactedJson = redactSensitiveText(jsonPayload);
+    for (const secret of [
+      'secret-cookie',
+      'secret-set-cookie',
+      'json-auth-secret',
+      'json-proxy-secret',
+      'ui-json-secret',
+      'wdctx-json-secret',
+      'cmuid-json-secret',
+      'csrf-json-secret',
+      'olx-at-1',
+      'olx-rt-1',
+      'olx-it-1',
+      'olx-cs-1',
+      'olx-cv-1',
+      'olx-at-2',
+      'olx-rt-2',
+    ]) {
+      expect(redactedJson).not.toContain(secret);
+    }
+
+    const oauthAndJwt =
+      'https://allegrolokalnie.pl/cb?code=oauthFirst123&state=ok ' +
+      'https://allegrolokalnie.pl/cb?state=ok&code=oauthSecond456#done ' +
+      'access_token=q_at&refresh_token=q_rt&id_token=q_it&client_secret=q_cs&code_verifier=q_cv&accessToken=q_at2&refreshToken=q_rt2 ' +
+      'jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sigPart12345 ' +
+      '_ui_key=rawUiKey; wdctx=rawWdctx; _cmuid=rawCmuid; X-CSRF-Token: rawCsrf; SFMyNTY.rawPayload.rawSig';
+    const redactedOAuth = redactSensitiveText(oauthAndJwt);
+    expect(redactedOAuth).toContain('?code=***&state=ok');
+    expect(redactedOAuth).toContain('&code=***#done');
+    expect(redactedOAuth).toContain('eyJ***.***');
+    expect(redactedOAuth).toContain('_ui_key=***');
+    expect(redactedOAuth).toContain('wdctx=***');
+    expect(redactedOAuth).toContain('_cmuid=***');
+    expect(redactedOAuth).toContain('X-CSRF-Token: ***');
+    expect(redactedOAuth).toContain('SFMyNTY.***');
+    for (const secret of [
+      'oauthFirst123',
+      'oauthSecond456',
+      'q_at',
+      'q_rt',
+      'q_it',
+      'q_cs',
+      'q_cv',
+      'q_at2',
+      'q_rt2',
+      'sigPart12345',
+      'rawUiKey',
+      'rawWdctx',
+      'rawCmuid',
+      'rawCsrf',
+      'rawPayload',
+    ]) {
+      expect(redactedOAuth).not.toContain(secret);
+    }
+
+    // Username-only proxyUrl percent-decoding + query email false-positive guard
+    const tokenProxy = 'http://tok%2Bsecret%3D1@proxy.internal:8443';
+    const tokenLog = `Proxy ${tokenProxy} failed for raw tok+secret=1 and encoded tok%2Bsecret%3D1`;
+    const redactedTokenLog = redactSensitiveText(tokenLog, tokenProxy);
+    expect(redactedTokenLog).toContain('http://***@proxy.internal:8443');
+    expect(redactedTokenLog).not.toContain('tok+secret=1');
+    expect(redactedTokenLog).not.toContain('tok%2Bsecret%3D1');
+
+    expect(redactSensitiveText('https://example.com?email=a@b.com')).toBe(
+      'https://example.com?email=a@b.com'
+    );
+    expect(redactSensitiveText('https://example.com/profile?contact=alice@example.org#top')).toBe(
+      'https://example.com/profile?contact=alice@example.org#top'
+    );
+  });
+
+  it('sanitizeLogText strips ANSI CSI/OSC/2-byte ESC sequences, redacts before newline flattening, and replaces C0/DEL control chars', () => {
+    const rawLog =
+      '\u001b[31mCookie: _ui_key=cookieSecretVal\r\n' +
+      'Authorization: Bearer bearerSecret1234\n' +
+      '\u001b]0;spoofedWindowTitle\u0007' +
+      '\u001b]8;;https://evil.example\u001b\\' +
+      '\u001bM\tSAFE_VISIBLE_LINE\u0000\u001f\u007f';
+
+    const sanitized = sanitizeLogText(rawLog);
+    expect(sanitized).not.toContain('cookieSecretVal');
+    expect(sanitized).not.toContain('bearerSecret1234');
+    expect(sanitized).not.toContain('spoofedWindowTitle');
+    expect(sanitized).not.toContain('evil.example');
+    expect(sanitized).not.toMatch(/\u001b/);
+    expect(sanitized).not.toMatch(/[\u0000-\u001f\u007f]/);
+    expect(sanitized).toContain('Cookie: ***');
+    expect(sanitized).toContain('Authorization: ***');
+    expect(sanitized).toContain('SAFE_VISIBLE_LINE');
+  });
+
+  it('redacts p%40ss%3A123 encoded proxy passwords, IPv6 userinfo URLs, and multiline JSON with ANSI escapes', () => {
+    const colonProxy = 'http://alice:p%40ss%3A123@proxy.internal:8080';
+    const colonRaw = `Connect via ${colonProxy}/path (decoded p@ss:123 and encoded p%40ss%3A123)`;
+    const colonRedacted = redactSensitiveText(colonRaw, colonProxy);
+    expect(colonRedacted).not.toContain('p@ss:123');
+    expect(colonRedacted).not.toContain('p%40ss%3A123');
+    expect(redactSensitiveText('http://alice:p%40ss%3A123@proxy.internal:8080/path')).toBe(
+      'http://alice:***@proxy.internal:8080/path'
+    );
+
+    expect(maskProxyUrl('https://user:pass@[::1]:8080/path')).toBe(
+      'https://user:***@[::1]:8080/path'
+    );
+    expect(maskProxyUrl('https://token@[::1]:8080/path')).toBe(
+      'https://***@[::1]:8080/path'
+    );
+    expect(redactSensitiveText('Failed https://user:pass@[::1]:8080/path')).toBe(
+      'Failed https://user:***@[::1]:8080/path'
+    );
+    expect(redactSensitiveText('Failed https://token@[::1]:8080/path')).toBe(
+      'Failed https://***@[::1]:8080/path'
+    );
+    expect(redactSensitiveText('Failed https://:pass@[::1]:8080/path')).toBe(
+      'Failed https://:***@[::1]:8080/path'
+    );
+
+    const multilineJsonAnsi =
+      '{\n' +
+      '  "cookie": "\u001b[31m_ui_key=secretJsonLine1\nsecretJsonLine2\u001b[0m",\n' +
+      '  "authorization": "Bearer \u001b]0;spoof\u0007secretJsonBearer"\n' +
+      '}';
+    const sanitizedJson = sanitizeLogText(multilineJsonAnsi);
+    expect(sanitizedJson).not.toContain('secretJsonLine1');
+    expect(sanitizedJson).not.toContain('secretJsonLine2');
+    expect(sanitizedJson).not.toContain('secretJsonBearer');
+    expect(sanitizedJson).not.toContain('spoof');
+    expect(sanitizedJson).not.toMatch(/\u001b|[\r\n]/);
+    expect(sanitizedJson).toContain('"cookie":"***"');
+    expect(sanitizedJson).toContain('"authorization":"***"');
+
+    const escapedJson = redactSensitiveText('{"client_secret":"abc\\"def","_ui_key":"x\\"y"}');
+    expect(escapedJson).toBe('{"client_secret":"***","_ui_key":"***"}');
+  });
+
+  it('validateAlertWebhookUrl and SessionAlertNotifier enforce ${origin}/*** masking and block ::/96 & NAT64 64:ff9b::/96 while allowing ::1', async () => {
+    const notifierWithPath = new SessionAlertNotifier({
+      webhookUrl: 'https://hooks.example.com/services/T123/B456/SECRET_TOKEN?api_key=leak#frag',
+      fetcher: vi.fn(async () => {
+        throw new Error('POST https://hooks.example.com/services/T123/B456/SECRET_TOKEN?api_key=leak failed');
+      }) as unknown as typeof fetch,
+      dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+    expect(notifierWithPath.isEnabled()).toBe(true);
+    expect(notifierWithPath.getMaskedWebhookUrl()).toBe('https://hooks.example.com/***');
+
+    const rootNotifier = new SessionAlertNotifier({
+      webhookUrl: 'https://hooks.example.com/',
+    });
+    expect(rootNotifier.getMaskedWebhookUrl()).toBe('https://hooks.example.com');
+
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const delivered = await notifierWithPath.notify('session_revoked', 'allegrolokalnie.pl', {
+        message: 'Failure at https://hooks.example.com/services/T123/B456/SECRET_TOKEN?api_key=leak',
+      });
+      expect(delivered).toBe(false);
+      const stderrOutput = stderrSpy.mock.calls.map((c) => String(c[0])).join('');
+      expect(stderrOutput).toContain('https://hooks.example.com/***');
+      expect(stderrOutput).not.toContain('SECRET_TOKEN');
+      expect(stderrOutput).not.toContain('api_key=leak');
+    } finally {
+      stderrSpy.mockRestore();
+    }
+
+    // Loopback ::1 allowed on HTTP and HTTPS
+    expect(validateAlertWebhookUrl('http://[::1]:8080/hook').hostname).toBe('[::1]');
+    expect(validateAlertWebhookUrl('https://[::1]/hook').hostname).toBe('[::1]');
+
+    // IPv4-compatible ::/96 and NAT64 64:ff9b::/96 blocked (::0.0.0.1 == ::1 is allowed)
+    const blockedIpv6Urls = [
+      'https://[::169.254.169.254]/hook',
+      'https://[::0.0.0.2]/hook',
+      'https://[::a9fe:a9fe]/hook',
+      'https://[64:ff9b::169.254.169.254]/hook',
+      'https://[64:ff9b::10.0.0.1]/hook',
+      'https://[64:ff9b::a9fe:a9fe]/hook',
+    ];
+    for (const badUrl of blockedIpv6Urls) {
+      expect(() => validateAlertWebhookUrl(badUrl)).toThrow(LokalnieError);
+    }
   });
 });
