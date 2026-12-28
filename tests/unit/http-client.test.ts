@@ -172,6 +172,36 @@ describe('Milestone 2 — CookieJar & LokalnieHttpClient', () => {
         cookies: { _ui_key: 'wintok', _cmuid: 'c1' },
       });
 
+      const winPercentCurl = `curl ^"https://allegrolokalnie.pl/^" ^\r\n  -H ^"Cookie: _ui_key=tok^%3D1^%2B2; _cmuid=c1^" ^\r\n  -H ^"User-Agent: Win^%20Agent^"`;
+      expect(parseCookieString(winPercentCurl)).toEqual({
+        cookies: { _ui_key: 'tok%3D1%2B2', _cmuid: 'c1' },
+        userAgent: 'Win%20Agent',
+      });
+
+      const ansiCCurl = `curl 'https://allegrolokalnie.pl/' \\
+  -H $'user-agent: Mozilla/5.0 (Bob\\'s\\x20UA^1\\u0021)' \\
+  -H $'cookie: _ui_key=a\\'b\\\\c^%20^\\'d; wdctx=v5\\x3d1'`;
+      expect(parseCookieString(ansiCCurl)).toEqual({
+        cookies: { _ui_key: "a'b\\c^%20^'d", wdctx: 'v5=1' },
+        userAgent: "Mozilla/5.0 (Bob's UA^1!)",
+      });
+
+      const ansiCCookieFlagCurl = `curl 'https://allegrolokalnie.pl/' -b $'_ui_key=flag\\'1\\\\2^%3; _cmuid=c2'`;
+      expect(parseCookieString(ansiCCookieFlagCurl)).toEqual({
+        cookies: { _ui_key: "flag'1\\2^%3", _cmuid: 'c2' },
+      });
+
+      const mixedCompressedCurl = [
+        'curl ^"https://allegrolokalnie.pl/^" ^',
+        '  --compressed ^',
+        '  -H ^"user-agent: Win^%20Agent^" ^',
+        "  -H $'cookie: _ui_key=a\\\\\\'b^%20c; wdctx=1'",
+      ].join('\r\n');
+      expect(parseCookieString(mixedCompressedCurl)).toEqual({
+        cookies: { _ui_key: "a\\'b^%20c", wdctx: '1' },
+        userAgent: 'Win%20Agent',
+      });
+
       expect(() => parseCookieString('curl https://allegrolokalnie.pl/')).toThrow(LokalnieError);
     });
 

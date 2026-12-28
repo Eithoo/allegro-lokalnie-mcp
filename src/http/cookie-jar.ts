@@ -29,11 +29,131 @@ const COOKIE_ATTRIBUTE_NAMES = new Set([
   'partitioned',
 ]);
 
+function countTrailingBackslashes(text: string): number {
+  let count = 0;
+  for (let i = text.length - 1; i >= 0 && text[i] === '\\'; i--) {
+    count += 1;
+  }
+  return count;
+}
+
 function normalizeWindowsCurlEscapes(raw: string): string {
-  return raw
-    .replace(/\^\r?\n/g, ' ')
-    .replace(/\\\r?\n/g, ' ')
-    .replace(/\^([\\"'^&|<>])/g, '$1');
+  let out = '';
+  let i = 0;
+  let inDoubleQuote = false;
+  let inCmdDoubleQuote = false;
+
+  while (i < raw.length) {
+    if (!inDoubleQuote && !inCmdDoubleQuote) {
+      if (raw[i] === '$' && raw[i + 1] === "'") {
+        let j = i + 2;
+        while (j < raw.length) {
+          if (raw[j] === '\\' && j + 1 < raw.length) {
+            j += 2;
+            continue;
+          }
+          if (raw[j] === "'") {
+            j += 1;
+            break;
+          }
+          j += 1;
+        }
+        out += raw.slice(i, j);
+        i = j;
+        continue;
+      }
+
+      if (raw[i] === "'") {
+        let j = i + 1;
+        while (j < raw.length && raw[j] !== "'") {
+          j += 1;
+        }
+        if (j < raw.length && raw[j] === "'") {
+          j += 1;
+        }
+        out += raw.slice(i, j);
+        i = j;
+        continue;
+      }
+    }
+
+    if (raw[i] === '^') {
+      if (raw[i + 1] === '\r' && raw[i + 2] === '\n') {
+        out += ' ';
+        i += 3;
+        continue;
+      }
+      if (raw[i + 1] === '\n') {
+        out += ' ';
+        i += 2;
+        continue;
+      }
+      const nextChar = raw[i + 1];
+      if (nextChar !== undefined && /^[\\"'^&|<>%]$/.test(nextChar)) {
+        if (nextChar === '"') {
+          if (!inDoubleQuote && !inCmdDoubleQuote) {
+            inCmdDoubleQuote = true;
+          } else if (inCmdDoubleQuote && countTrailingBackslashes(out) % 2 === 0) {
+            inCmdDoubleQuote = false;
+          }
+        }
+        out += nextChar;
+        i += 2;
+        continue;
+      }
+    }
+
+    if (raw[i] === '\\') {
+      if (raw[i + 1] === '\r' && raw[i + 2] === '\n') {
+        out += ' ';
+        i += 3;
+        continue;
+      }
+      if (raw[i + 1] === '\n') {
+        out += ' ';
+        i += 2;
+        continue;
+      }
+      if (inDoubleQuote && raw[i + 1] !== undefined) {
+        out += raw[i]! + raw[i + 1]!;
+        i += 2;
+        continue;
+      }
+    }
+
+    if (raw[i] === '"' && !inCmdDoubleQuote) {
+      inDoubleQuote = !inDoubleQuote;
+    }
+
+    out += raw[i]!;
+    i += 1;
+  }
+
+  return out;
+}
+
+function decodeAnsiCString(inner: string): string {
+  return inner.replace(
+    /\\(\\|'|"|n|r|t|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})/g,
+    (_full, seq: string) => {
+      switch (seq) {
+        case '\\':
+          return '\\';
+        case "'":
+          return "'";
+        case '"':
+          return '"';
+        case 'n':
+          return '\n';
+        case 'r':
+          return '\r';
+        case 't':
+          return '\t';
+        default:
+          return String.fromCharCode(Number.parseInt(seq.slice(1), 16));
+      }
+    }
+  );
 }
 
 function unquoteShellArg(raw: string): string {
@@ -49,17 +169,38 @@ function unquoteShellArg(raw: string): string {
 
 function extractCurlFlagHeader(command: string, headerName: string): string | undefined {
   const escapedName = headerName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const sqRegex = new RegExp(`(?:-H|--header)\\s+'\\s*${escapedName}\\s*:\\s*([^']+)'`, 'i');
-  const dqRegex = new RegExp(`(?:-H|--header)\\s+"\\s*${escapedName}\\s*:\\s*([^"]+)"`, 'i');
-  const match = command.match(sqRegex) ?? command.match(dqRegex);
-  return match?.[1]?.trim();
+  const flagRegex = /(?:^|\s)(?:-H|--header)\s+(?:\$'((?:[^'\\]|\\.)*)'|'([^']*)'|"((?:[^"\\]|\\.)*)")/gi;
+  const headerRegex = new RegExp(`^\\s*${escapedName}\\s*:\\s*([\\s\\S]*)$`, 'i');
+
+  for (const match of command.matchAll(flagRegex)) {
+    const decodedArg =
+      match[1] !== undefined
+        ? decodeAnsiCString(match[1])
+        : (match[2] ?? match[3] ?? '');
+    const headerMatch = decodedArg.match(headerRegex);
+    if (headerMatch) {
+      const value = headerMatch[1]?.trim();
+      if (value) {
+        return value;
+      }
+    }
+  }
+  return undefined;
 }
 
 function extractCurlCookieFlag(command: string): string | undefined {
-  const sqRegex = /(?:^|\s)(?:-b|--cookie)\s+'([^']+)'/i;
-  const dqRegex = /(?:^|\s)(?:-b|--cookie)\s+"([^"]+)"/i;
-  const match = command.match(sqRegex) ?? command.match(dqRegex);
-  return match?.[1]?.trim();
+  const flagRegex = /(?:^|\s)(?:-b|--cookie)\s+(?:\$'((?:[^'\\]|\\.)*)'|'([^']*)'|"((?:[^"\\]|\\.)*)")/gi;
+  for (const match of command.matchAll(flagRegex)) {
+    const decodedArg =
+      match[1] !== undefined
+        ? decodeAnsiCString(match[1])
+        : (match[2] ?? match[3] ?? '');
+    const trimmed = decodedArg.trim();
+    if (trimmed) {
+      return trimmed;
+    }
+  }
+  return undefined;
 }
 
 /**

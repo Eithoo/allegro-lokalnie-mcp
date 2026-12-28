@@ -25,7 +25,7 @@ export function registerFavoritesTools(
     {
       title: 'List Favorites',
       description:
-        "[Requires login] List the authenticated user's observed/favorited Allegro Lokalnie listings (/konto/oferty/obserwowane).",
+        "[Requires login] List the authenticated user's observed/favorited Allegro Lokalnie listings (parses /konto/oferty/obserwowane page 1 and slices in memory by offset/limit).",
       inputSchema: {
         domain: z.string().default(DEFAULT_DOMAIN).describe('Allegro Lokalnie domain'),
         limit: z.number().int().min(1).max(50).default(20).describe('Max observed listings (default: 20)'),
@@ -101,7 +101,7 @@ export function registerFavoritesTools(
     {
       title: 'List Saved Searches',
       description:
-        "[Requires login] List the authenticated user's saved search subscriptions (/konto/wyszukiwania/obserwowane).",
+        "[Requires login] List the authenticated user's saved search subscriptions (parses /konto/wyszukiwania/obserwowane page 1 and slices in memory by offset/limit).",
       inputSchema: {
         domain: z.string().default(DEFAULT_DOMAIN).describe('Allegro Lokalnie domain'),
         limit: z.number().int().min(1).max(50).default(20).describe('Max saved searches (default: 20)'),

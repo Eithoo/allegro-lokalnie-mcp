@@ -246,10 +246,12 @@ export function parseListingPageHtml<TDomain extends string = LokalnieDomain>(
     try {
       const resolved = new URL(rawHref, origin);
       const host = resolved.hostname.toLowerCase();
-      if (
-        resolved.protocol !== 'https:' ||
-        (!host.endsWith('allegrolokalnie.pl') && !host.endsWith('allegro.pl'))
-      ) {
+      const isAllowedHost =
+        host === 'allegrolokalnie.pl' ||
+        host.endsWith('.allegrolokalnie.pl') ||
+        host === 'allegro.pl' ||
+        host.endsWith('.allegro.pl');
+      if (resolved.protocol !== 'https:' || !isAllowedHost) {
         continue;
       }
       canonicalUrl = `${resolved.origin}${resolved.pathname}`;
@@ -346,7 +348,7 @@ export function parseListingPageHtml<TDomain extends string = LokalnieDomain>(
         card
           .querySelectorAll('.mlc-itembox__bidding-props')
           .map((el) => el.text)
-          .join('')
+          .join(' ')
       );
       const counts = parsePolishBidderCounts(biddingPropsText);
       biddersCount = counts.biddersCount;

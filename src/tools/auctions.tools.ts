@@ -208,7 +208,7 @@ export function registerAuctionTools(
       {
         title: 'List My Bids',
         description:
-          "[Requires login] List the authenticated user's active auction bids (/konto/oferty/licytuje) and won purchases (/konto/oferty/kupione).",
+          "[Requires login] List the authenticated user's active auction bids (parses /konto/oferty/licytuje page 1) and won purchases (parses /konto/oferty/kupione page 1), slicing in memory by limit.",
         inputSchema: {
           include_won: z
             .boolean()
