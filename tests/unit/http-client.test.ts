@@ -1088,18 +1088,33 @@ describe('Milestone 2 — CookieJar & LokalnieHttpClient', () => {
       });
 
       await new Promise<void>((resolve) => {
-        server.listen(0, '127.0.0.1', () => resolve());
+        server.listen(0, () => resolve());
       });
 
       try {
         const port = (server.address() as AddressInfo).port;
-        const targetUrl = `https://127.0.0.1:${port}/health`;
+        const targetUrl = `https://localhost:${port}/health`;
 
         const strictClient = createClient({
           maxRetries: 0,
           minRequestIntervalMs: 0,
         });
-        await expect(strictClient.requestJson({ url: targetUrl })).rejects.toThrow();
+        let tlsErr: unknown;
+        try {
+          await strictClient.requestJson({ url: targetUrl });
+        } catch (err) {
+          tlsErr = err;
+        }
+        expect(tlsErr).toBeDefined();
+        const errChainText = [
+          tlsErr instanceof Error ? tlsErr.message : String(tlsErr),
+          (tlsErr as { code?: string })?.code ?? '',
+          (tlsErr as { cause?: Error & { code?: string } })?.cause?.message ?? '',
+          (tlsErr as { cause?: Error & { code?: string } })?.cause?.code ?? '',
+        ].join(' ');
+        expect(errChainText).toMatch(
+          /self[- ]signed|certificate|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN/i
+        );
 
         const permissiveClient = createClient({
           maxRetries: 0,
