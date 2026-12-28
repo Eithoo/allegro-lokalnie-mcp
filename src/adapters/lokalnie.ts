@@ -57,6 +57,21 @@ import { LruCache } from '../utils/lru-cache.js';
 const MAX_IMAGES_HARD_CAP = 20;
 const MAX_TOTAL_IMAGE_BYTES = DEFAULT_MAX_IMAGE_BYTES;
 const MAX_SEARCH_PAGES_PER_CALL = 3;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Maximum items requested per sub-query in a single-pass multi-query search (`2 * DEFAULT_PAGE_SIZE`).
+ */
+export const MAX_MULTI_QUERY_SUB_FETCH = DEFAULT_PAGE_SIZE * 2;
+
+const hasMoreUpstreamMap = new WeakMap<object, boolean>();
+
+/**
+ * Returns whether upstream reported additional pages beyond what `searchListings` fetched.
+ */
+export function getHasMoreUpstream(result: object): boolean | undefined {
+  return hasMoreUpstreamMap.get(result);
+}
 
 const CITIES_SUGGESTIONS_QUERY = `
 query citiesSuggestions($phrase: String!) {
@@ -81,7 +96,7 @@ query searchSuggestions($phrase: String!) {
 }`.trim();
 
 const COMPANY_DETAILS_QUERY = `
-query CompanyDetails($userId: String!) {
+query CompanyDetails($userId: BinaryId!) {
   userCompanyInfo(userId: $userId) {
     address
     city
@@ -353,6 +368,13 @@ export class LokalnieAdapter {
   public async searchListings(
     params: SearchListingsParams<LokalnieDomain> = {}
   ): Promise<NormalizedSearchResult<LokalnieDomain>> {
+    if (params.regionId !== undefined && String(params.regionId).trim() !== '') {
+      throw new LokalnieError(
+        'regionId filtering is not supported on Allegro Lokalnie; use cityId / location (city name or slug) with optional distanceKm instead.',
+        'INVALID_PARAMETERS'
+      );
+    }
+
     const domain = params.domain ?? this.defaultDomain;
     const categoryPath = resolveCategoryPath(params.categoryId);
     const citySlug = await this.resolveCitySlug(params.cityId, domain);
@@ -364,7 +386,7 @@ export class LokalnieAdapter {
       'PLN'
     );
 
-    const limit = Math.min(50, Math.max(1, params.limit ?? 20));
+    const limit = Math.min(MAX_MULTI_QUERY_SUB_FETCH, Math.max(1, params.limit ?? 20));
     const offset = Math.max(0, params.offset ?? 0);
     const needsExtraHeadroom = Boolean(
       params.excludePromoted ||
@@ -383,6 +405,8 @@ export class LokalnieAdapter {
     const cappedPages = Math.min(MAX_SEARCH_PAGES_PER_CALL, Math.max(1, pagesToFetch));
 
     const collected: NormalizedListingSummary<LokalnieDomain>[] = [];
+    const seenIds = new Set<string>();
+    let rawCollectedCount = 0;
     let rawUpstreamTotalCount = 0;
     let hasMoreUpstream = false;
     let partial = false;
@@ -428,17 +452,31 @@ export class LokalnieAdapter {
       }
 
       const sliceStart = i === 0 ? startIndexInPage : 0;
-      collected.push(...parsed.listings.slice(sliceStart));
+      const pageSlice = parsed.listings.slice(sliceStart);
+      rawCollectedCount += pageSlice.length;
+      for (const item of pageSlice) {
+        if (seenIds.has(item.id)) {
+          continue;
+        }
+        seenIds.add(item.id);
+        collected.push(item);
+      }
 
       const hasNextPage = Boolean(parsed.navigation?.has_next_page) && parsed.listings.length > 0;
       hasMoreUpstream =
         parsed.navigation !== undefined
           ? hasNextPage
-          : rawUpstreamTotalCount > offset + collected.length && parsed.listings.length > 0;
+          : rawUpstreamTotalCount > offset + rawCollectedCount && parsed.listings.length > 0;
       if (!hasNextPage) {
         break;
       }
     }
+
+    const hasExplicitPriceBounds =
+      params.minPrice !== undefined ||
+      params.maxPrice !== undefined ||
+      priceConversion?.effectiveMinPrice !== undefined ||
+      priceConversion?.effectiveMaxPrice !== undefined;
 
     const hasExplicitClientFilter = Boolean(
       params.excludePromoted ||
@@ -468,7 +506,11 @@ export class LokalnieAdapter {
     }
 
     // Enforce local PLN bounds strictly in case sponsored/promoted slots ignored query filters
+    // and drop free/exchange (amount === null) listings whenever explicit price bounds are set
     const preLocalPriceCount = filtered.length;
+    if (hasExplicitPriceBounds) {
+      filtered = filtered.filter((item) => item.price.amount !== null);
+    }
     if (priceConversion?.effectiveMinPrice !== undefined) {
       filtered = filtered.filter(
         (item) =>
@@ -535,6 +577,9 @@ export class LokalnieAdapter {
 
       // Re-apply price bounds after enrichment if price shifted
       const prePostEnrichmentCount = finalListings.length;
+      if (hasExplicitPriceBounds) {
+        finalListings = finalListings.filter((item) => item.price.amount !== null);
+      }
       if (priceConversion?.effectiveMinPrice !== undefined) {
         finalListings = finalListings.filter(
           (item) =>
@@ -606,7 +651,7 @@ export class LokalnieAdapter {
         : 'filtered_window'
       : undefined;
 
-    return {
+    const result: NormalizedSearchResult<LokalnieDomain> = {
       platform: 'allegro_lokalnie',
       domain,
       ...(params.query ? { query: params.query } : {}),
@@ -631,6 +676,8 @@ export class LokalnieAdapter {
       ...(wafError ? { wafError } : {}),
       listings: finalListings,
     };
+    hasMoreUpstreamMap.set(result, hasMoreUpstream);
+    return result;
   }
 
   /**
@@ -794,6 +841,7 @@ export class LokalnieAdapter {
     const cappedPages = Math.min(MAX_SEARCH_PAGES_PER_CALL, Math.max(1, pagesToFetch));
 
     const collected: NormalizedListingSummary<LokalnieDomain>[] = [];
+    const seenIds = new Set<string>();
     let totalCount = 0;
 
     for (let i = 0; i < cappedPages; i++) {
@@ -811,7 +859,13 @@ export class LokalnieAdapter {
       }
 
       const sliceStart = i === 0 ? startIndexInPage : 0;
-      collected.push(...parsed.listings.slice(sliceStart));
+      for (const item of parsed.listings.slice(sliceStart)) {
+        if (seenIds.has(item.id)) {
+          continue;
+        }
+        seenIds.add(item.id);
+        collected.push(item);
+      }
 
       if (!parsed.navigation?.has_next_page || parsed.listings.length === 0) {
         break;
@@ -823,23 +877,45 @@ export class LokalnieAdapter {
 
     if (options.includeCompanyInfo) {
       try {
-        const companyRes = await this.httpClient.requestJson<RawCompanyInfoResponse>({
-          url: `https://${domain}/mobile_api`,
-          method: 'POST',
-          domain,
-          json: {
-            operationName: 'CompanyDetails',
-            query: COMPANY_DETAILS_QUERY,
-            variables: { userId: handle },
-          },
-        });
-        if (companyRes?.data?.userCompanyInfo) {
-          sellerCompanyInfo = companyRes.data.userCompanyInfo;
+        let sellerUuid: string | undefined = UUID_REGEX.test(handle) ? handle : undefined;
+        if (!sellerUuid && collected.length > 0) {
+          const { parsed } = await this.fetchAndParseOfferPage(collected[0]!.url, domain);
+          const candidateId = parsed.details.seller?.id?.trim();
+          if (candidateId && UUID_REGEX.test(candidateId)) {
+            sellerUuid = candidateId;
+          }
+        }
+
+        if (!sellerUuid) {
+          logger.warn(
+            `Skipping CompanyDetails lookup for seller "${handle}": unable to resolve seller UUID.`
+          );
+        } else {
+          const companyRes = await this.httpClient.requestJson<RawCompanyInfoResponse>({
+            url: `https://${domain}/mobile_api`,
+            method: 'POST',
+            domain,
+            json: {
+              operationName: 'CompanyDetails',
+              query: COMPANY_DETAILS_QUERY,
+              variables: { userId: sellerUuid },
+            },
+          });
+          if (Array.isArray(companyRes?.errors) && companyRes.errors.length > 0) {
+            logger.warn(
+              `CompanyDetails GraphQL errors for seller "${sellerUuid}": ${companyRes.errors.map((e) => e.message).join('; ')}`
+            );
+          } else if (companyRes?.data?.userCompanyInfo) {
+            sellerCompanyInfo = companyRes.data.userCompanyInfo;
+          }
         }
       } catch (error) {
         if (error instanceof LokalnieWafError || error instanceof LokalnieAuthError) {
           throw error;
         }
+        logger.warn(
+          `Failed to retrieve CompanyDetails for seller "${handle}": ${error instanceof Error ? error.message : String(error)}`
+        );
       }
     }
 
@@ -1019,12 +1095,13 @@ export class LokalnieAdapter {
           variables: { phrase: trimmed },
         },
       });
-      locations = res?.data?.listingCitiesSuggestions ?? [];
-      for (const loc of locations) {
-        if (loc.slug && loc.name) {
-          this.citySlugCache.set(`${domain}:${loc.name.toLowerCase()}`, loc.slug);
-        }
+      if (Array.isArray(res?.errors) && res.errors.length > 0) {
+        throw new LokalnieError(
+          `GraphQL citiesSuggestions failed: ${res.errors.map((e) => e.message).join('; ')}`,
+          'UPSTREAM_API_ERROR'
+        );
       }
+      locations = res?.data?.listingCitiesSuggestions ?? [];
     }
 
     if (type === 'both' || type === 'categories') {
@@ -1038,7 +1115,19 @@ export class LokalnieAdapter {
           variables: { phrase: trimmed },
         },
       });
+      if (Array.isArray(res?.errors) && res.errors.length > 0) {
+        throw new LokalnieError(
+          `GraphQL searchSuggestions failed: ${res.errors.map((e) => e.message).join('; ')}`,
+          'UPSTREAM_API_ERROR'
+        );
+      }
       categories = res?.data?.listingSearchSuggestions ?? [];
+    }
+
+    for (const loc of locations) {
+      if (loc.slug && loc.name) {
+        this.citySlugCache.set(`${domain}:${loc.name.toLowerCase()}`, loc.slug);
+      }
     }
 
     const result = { locations, categories };

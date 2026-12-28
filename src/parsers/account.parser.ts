@@ -1,6 +1,8 @@
 /**
  * @fileoverview node-html-parser-based Phoenix SSR HTML & React JSON island parsers for
- * authenticated Allegro Lokalnie `/konto/*` pages:
+ * authenticated Allegro Lokalnie `/konto/*` pages (page 1 only — upstream endpoints either
+ * omit pagination islands or lack `data-mlc-listing-navigation` metadata, so callers slice
+ * the returned page-1 results in memory):
  * - `/konto/oferty/obserwowane` (`data-followed-items.offers`)
  * - `/konto/wyszukiwania/obserwowane` (`data-followed-items.searches`)
  * - `/konto/oferty/licytuje` (`[data-testid="my-offers-list"]`)
@@ -54,8 +56,34 @@ function resolveOfferLocation(
   return { fullLocation: '' };
 }
 
+function resolveAccountOfferUrl(rawUrl: string | undefined, domain: string): string | undefined {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  try {
+    const resolved = new URL(trimmed, `https://${domain}`);
+    const host = resolved.hostname.toLowerCase();
+    const normalizedDomain = domain.trim().toLowerCase();
+    const isAllowedHost =
+      host === normalizedDomain ||
+      host === 'allegrolokalnie.pl' ||
+      host.endsWith('.allegrolokalnie.pl') ||
+      host === 'allegro.pl' ||
+      host.endsWith('.allegro.pl');
+    if (resolved.protocol !== 'https:' || !isAllowedHost) {
+      return undefined;
+    }
+    return resolved.toString();
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Parses `/konto/oferty/obserwowane` HTML (`div[data-followed-items]`).
+ * Parses page 1 only (`konto-obserwowane` renders no `data-mlc-listing-navigation` pagination metadata).
  */
 export function parseFollowedOffersHtml<TDomain extends string = LokalnieDomain>(
   html: string,
@@ -66,9 +94,18 @@ export function parseFollowedOffersHtml<TDomain extends string = LokalnieDomain>
   const parsed = safeParseJson<RawFollowedItemsOffers>(rawJson);
   const offers = Array.isArray(parsed?.offers) ? parsed.offers : [];
 
-  return offers.map((offer) => {
-    const rawUrl = offer.url?.trim() || `/oferta/${offer.id}`;
-    const resolvedUrl = new URL(rawUrl, `https://${domain}`).toString();
+  const results: NormalizedFavoriteItem<TDomain>[] = [];
+  for (const offer of offers) {
+    const fallbackId = typeof offer.id === 'string' ? offer.id.trim() : '';
+    const resolvedUrl =
+      resolveAccountOfferUrl(offer.url, domain) ??
+      (fallbackId
+        ? resolveAccountOfferUrl(`/oferta/${encodeURIComponent(fallbackId)}`, domain)
+        : undefined);
+    if (!resolvedUrl) {
+      continue;
+    }
+
     let slug: string | undefined;
     try {
       slug = parseListingIdOrUrl(resolvedUrl).slug;
@@ -138,15 +175,18 @@ export function parseFollowedOffersHtml<TDomain extends string = LokalnieDomain>
       ...(endingInSeconds !== undefined ? { endingInSeconds } : {}),
     };
 
-    return {
+    results.push({
       adId: offer.id,
       listing: summary,
-    };
-  });
+    });
+  }
+
+  return results;
 }
 
 /**
  * Parses `/konto/wyszukiwania/obserwowane` HTML (`div[data-followed-items]`).
+ * Parses page 1 only (`konto-wyszukiwania-obserwowane` renders no pagination island).
  */
 export function parseSavedSearchesHtml(
   html: string,
@@ -158,9 +198,7 @@ export function parseSavedSearchesHtml(
   const searches = Array.isArray(parsed?.searches) ? parsed.searches : [];
 
   return searches.map((entry) => {
-    const resolvedUrl = entry.url
-      ? new URL(entry.url, `https://${domain}`).toString()
-      : undefined;
+    const resolvedUrl = resolveAccountOfferUrl(entry.url, domain);
     return {
       id: entry.id,
       ...(entry.title || entry.name ? { title: entry.title ?? entry.name } : {}),
@@ -175,6 +213,7 @@ export function parseSavedSearchesHtml(
 
 /**
  * Parses `/konto/oferty/licytuje` HTML (`[data-testid="my-offers-list"]`).
+ * Parses page 1 only (`konto-licytuje` renders no pagination island).
  */
 export function parseMyBiddingHtml<TDomain extends string = LokalnieDomain>(
   html: string,
@@ -218,8 +257,8 @@ export function parseMyBiddingHtml<TDomain extends string = LokalnieDomain>(
       continue;
     }
 
-    const fullUrl = new URL(rawHref, `https://${domain}`).toString();
-    if (seenUrls.has(fullUrl)) {
+    const fullUrl = resolveAccountOfferUrl(rawHref, domain);
+    if (!fullUrl || seenUrls.has(fullUrl)) {
       continue;
     }
     seenUrls.add(fullUrl);
@@ -280,6 +319,7 @@ export function parseMyBiddingHtml<TDomain extends string = LokalnieDomain>(
 
 /**
  * Parses `/konto/oferty/kupione` HTML (`[data-my-account-bought]`).
+ * Parses page 1 only (`konto-kupione` renders no `data-mlc-listing-navigation` pagination metadata).
  */
 export function parseBoughtTransactionsHtml<TDomain extends string = LokalnieDomain>(
   html: string,
@@ -294,8 +334,13 @@ export function parseBoughtTransactionsHtml<TDomain extends string = LokalnieDom
   for (const tx of transactions) {
     for (const txItem of tx.items ?? []) {
       const offerId = txItem.offer_id ?? txItem.id ?? tx.transaction_id;
-      const rawUrl = txItem.url?.trim() || (txItem.slug ? `/oferta/${txItem.slug}` : '');
-      const url = rawUrl ? new URL(rawUrl, `https://${domain}`).toString() : `https://${domain}/`;
+      const slugTrimmed = txItem.slug?.trim();
+      const url =
+        resolveAccountOfferUrl(txItem.url, domain) ??
+        (slugTrimmed
+          ? resolveAccountOfferUrl(`/oferta/${encodeURIComponent(slugTrimmed)}`, domain)
+          : undefined) ??
+        `https://${domain}/`;
       const cents = txItem.price_cents ?? tx.total_price_cents;
       items.push({
         platform: 'allegro_lokalnie',

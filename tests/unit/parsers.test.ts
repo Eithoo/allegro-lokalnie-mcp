@@ -308,5 +308,241 @@ describe('Milestone 3 — node-html-parser SSR Parsers against Real Fixtures', (
       expect(parseMyBiddingHtml('', 'allegrolokalnie.pl')).toEqual([]);
       expect(parseBoughtTransactionsHtml('', 'allegrolokalnie.pl')).toEqual([]);
     });
+
+    it('rejects lookalike Allegro hosts and joins split bidding-props elements with spaces', () => {
+      const html = `
+        <html><body>
+          <article class="mlc-itembox__container">
+            <a class="mlc-card" href="https://evilallegrolokalnie.pl/oferta/spoof-1">
+              <h3 class="mlc-itembox__title">Spoofed Domain</h3>
+            </a>
+          </article>
+          <article class="mlc-itembox__container">
+            <a class="mlc-card" href="https://allegro.pl.evil.example/oferta/spoof-2">
+              <h3 class="mlc-itembox__title">Suffix Spoof</h3>
+            </a>
+          </article>
+          <article class="mlc-itembox__container">
+            <a class="mlc-card" href="http://allegrolokalnie.pl/oferta/insecure-http">
+              <h3 class="mlc-itembox__title">Insecure HTTP</h3>
+            </a>
+          </article>
+          <article class="mlc-itembox__container">
+            <a class="mlc-card" href="https://allegrolokalnie.pl/oferta/valid-bidding-props">
+              <h3 class="mlc-itembox__title">Valid Bidding Card</h3>
+              <span class="mlc-itembox__offer-type mlc-itembox__offer-type--bidding">Licytacja</span>
+              <div class="mlc-itembox__price"><span class="ml-offer-price">100 zł</span></div>
+              <span class="mlc-itembox__bidding-props">3 osoby licytują</span>
+              <span class="mlc-itembox__bidding-props">5 ofert</span>
+            </a>
+          </article>
+        </body></html>
+      `;
+      const parsed = parseListingPageHtml(html, 'allegrolokalnie.pl');
+      expect(parsed.listings).toHaveLength(1);
+      expect(parsed.listings[0]?.url).toBe('https://allegrolokalnie.pl/oferta/valid-bidding-props');
+      expect(parsed.listings[0]?.biddersCount).toBe(3);
+      expect(parsed.listings[0]?.bidsCount).toBe(5);
+    });
+
+    it('isolates malformed, javascript:, and off-domain URLs across all four account parsers', () => {
+      const followedPayload = JSON.stringify({
+        offers: [
+          {
+            id: 'offer-js',
+            title: 'Fallback By Id',
+            url: 'javascript:alert(1)',
+            type: 'buy_now',
+            prices: { price_cents: 1000 },
+          },
+          {
+            id: 'offer-evil',
+            title: 'External Lookalike',
+            url: 'https://evilallegrolokalnie.pl/oferta/bad',
+            type: 'buy_now',
+            prices: { price_cents: 2000 },
+          },
+          {
+            id: '',
+            title: 'Unrecoverable Item',
+            url: 'http://[invalid-url',
+            type: 'buy_now',
+            prices: { price_cents: 3000 },
+          },
+        ],
+      }).replace(/"/g, '&quot;');
+      const followed = parseFollowedOffersHtml(
+        `<div data-followed-items="${followedPayload}"></div>`,
+        'allegrolokalnie.pl'
+      );
+      expect(followed).toHaveLength(2);
+      expect(followed[0]?.listing?.url).toBe('https://allegrolokalnie.pl/oferta/offer-js');
+      expect(followed[1]?.listing?.url).toBe('https://allegrolokalnie.pl/oferta/offer-evil');
+
+      const searchesPayload = JSON.stringify({
+        searches: [
+          { id: 's-ok', title: 'Valid', url: '/oferty/elektronika' },
+          { id: 's-js', title: 'Unsafe JS', url: 'javascript:alert(1)' },
+          { id: 's-ext', title: 'External', url: 'https://evilallegrolokalnie.pl/oferty' },
+          { id: 's-bad', title: 'Malformed', url: 'https://[broken' },
+        ],
+      }).replace(/"/g, '&quot;');
+      const searches = parseSavedSearchesHtml(
+        `<div data-followed-items="${searchesPayload}"></div>`,
+        'allegrolokalnie.pl'
+      );
+      expect(searches).toHaveLength(4);
+      expect(searches[0]?.url).toBe('https://allegrolokalnie.pl/oferty/elektronika');
+      expect(searches[1]?.url).toBeUndefined();
+      expect(searches[2]?.url).toBeUndefined();
+      expect(searches[3]?.url).toBeUndefined();
+
+      const biddingHtml = `
+        <div data-testid="my-offers-list">
+          <article data-offer-id="bad-js">
+            <a href="javascript:void('/oferta/x')">Bad JS</a>
+          </article>
+          <article data-offer-id="bad-host">
+            <a href="https://evilallegrolokalnie.pl/oferta/spoof">Bad Host</a>
+          </article>
+          <article data-offer-id="bad-syntax">
+            <a href="https://[broken/oferta/malformed">Bad Syntax</a>
+          </article>
+          <article data-offer-id="good-bid">
+            <a href="/oferta/good-bid-1">Good Bid</a>
+            <span class="ml-offer-price">50 zł</span>
+          </article>
+        </div>
+      `;
+      const bids = parseMyBiddingHtml(biddingHtml, 'allegrolokalnie.pl');
+      expect(bids).toHaveLength(1);
+      expect(bids[0]?.offerId).toBe('good-bid');
+      expect(bids[0]?.url).toBe('https://allegrolokalnie.pl/oferta/good-bid-1');
+
+      const boughtPayload = JSON.stringify({
+        transactions: [
+          {
+            transaction_id: 'tx-1',
+            total_price_cents: 5000,
+            items: [
+              {
+                offer_id: 'o-1',
+                title: 'Slug Fallback',
+                url: 'javascript:alert(1)',
+                slug: 'valid-slug-1',
+              },
+              {
+                offer_id: 'o-2',
+                title: 'Root Fallback',
+                url: 'https://evilallegrolokalnie.pl/oferta/bad',
+              },
+              {
+                offer_id: 'o-3',
+                title: 'Malformed Fallback',
+                url: 'https://[broken',
+              },
+            ],
+          },
+        ],
+      }).replace(/"/g, '&quot;');
+      const bought = parseBoughtTransactionsHtml(
+        `<div data-my-account-bought="${boughtPayload}"></div>`,
+        'allegrolokalnie.pl'
+      );
+      expect(bought).toHaveLength(3);
+      expect(bought[0]?.url).toBe('https://allegrolokalnie.pl/oferta/valid-slug-1');
+      expect(bought[1]?.url).toBe('https://allegrolokalnie.pl/');
+      expect(bought[2]?.url).toBe('https://allegrolokalnie.pl/');
+    });
+
+    it('rejects notallegrolokalnie.pl, allegrolokalnie.pl.evil.com, and javascript:alert(1) across listing and all 4 account parsers', () => {
+      const listingHtml = `
+        <html><body>
+          <article class="mlc-itembox__container">
+            <a class="mlc-card" href="https://notallegrolokalnie.pl/oferta/spoof-1">
+              <h3 class="mlc-itembox__title">Prefix Lookalike</h3>
+            </a>
+          </article>
+          <article class="mlc-itembox__container">
+            <a class="mlc-card" href="https://allegrolokalnie.pl.evil.com/oferta/spoof-2">
+              <h3 class="mlc-itembox__title">Suffix Lookalike</h3>
+            </a>
+          </article>
+          <article class="mlc-itembox__container">
+            <a class="mlc-card" href="javascript:alert(1)">
+              <h3 class="mlc-itembox__title">JS Protocol</h3>
+            </a>
+          </article>
+          <article class="mlc-itembox__container">
+            <a class="mlc-card" href="https://allegrolokalnie.pl/oferta/safe-card-1">
+              <h3 class="mlc-itembox__title">Safe Card</h3>
+            </a>
+          </article>
+        </body></html>
+      `;
+      const parsedListing = parseListingPageHtml(listingHtml, 'allegrolokalnie.pl');
+      expect(parsedListing.listings).toHaveLength(1);
+      expect(parsedListing.listings[0]?.url).toBe('https://allegrolokalnie.pl/oferta/safe-card-1');
+
+      const followedPayload = JSON.stringify({
+        offers: [
+          { id: '', title: 'Prefix', url: 'https://notallegrolokalnie.pl/oferta/x', type: 'buy_now' },
+          { id: '', title: 'Suffix', url: 'https://allegrolokalnie.pl.evil.com/oferta/x', type: 'buy_now' },
+          { id: '', title: 'JS', url: 'javascript:alert(1)', type: 'buy_now' },
+          { id: 'safe-fav', title: 'Safe', url: 'https://allegrolokalnie.pl/oferta/safe-fav', type: 'buy_now' },
+        ],
+      }).replace(/"/g, '&quot;');
+      const followed = parseFollowedOffersHtml(
+        `<div data-followed-items="${followedPayload}"></div>`,
+        'allegrolokalnie.pl'
+      );
+      expect(followed).toHaveLength(1);
+      expect(followed[0]?.adId).toBe('safe-fav');
+
+      const searchesPayload = JSON.stringify({
+        searches: [
+          { id: 's-1', title: 'Prefix', url: 'https://notallegrolokalnie.pl/oferty' },
+          { id: 's-2', title: 'Suffix', url: 'https://allegrolokalnie.pl.evil.com/oferty' },
+          { id: 's-3', title: 'JS', url: 'javascript:alert(1)' },
+        ],
+      }).replace(/"/g, '&quot;');
+      const searches = parseSavedSearchesHtml(
+        `<div data-followed-items="${searchesPayload}"></div>`,
+        'allegrolokalnie.pl'
+      );
+      expect(searches.map((s) => s.url)).toEqual([undefined, undefined, undefined]);
+
+      const biddingHtml = `
+        <div data-testid="my-offers-list">
+          <article data-offer-id="b-1"><a href="https://notallegrolokalnie.pl/oferta/1">Prefix</a></article>
+          <article data-offer-id="b-2"><a href="https://allegrolokalnie.pl.evil.com/oferta/2">Suffix</a></article>
+          <article data-offer-id="b-3"><a href="javascript:alert('/oferta/3')">JS</a></article>
+        </div>
+      `;
+      expect(parseMyBiddingHtml(biddingHtml, 'allegrolokalnie.pl')).toEqual([]);
+
+      const boughtPayload = JSON.stringify({
+        transactions: [
+          {
+            transaction_id: 'tx-sec',
+            total_price_cents: 1000,
+            items: [
+              { offer_id: 'o-1', title: 'Prefix', url: 'https://notallegrolokalnie.pl/oferta/1' },
+              { offer_id: 'o-2', title: 'Suffix', url: 'https://allegrolokalnie.pl.evil.com/oferta/2' },
+              { offer_id: 'o-3', title: 'JS', url: 'javascript:alert(1)' },
+            ],
+          },
+        ],
+      }).replace(/"/g, '&quot;');
+      const bought = parseBoughtTransactionsHtml(
+        `<div data-my-account-bought="${boughtPayload}"></div>`,
+        'allegrolokalnie.pl'
+      );
+      expect(bought.map((b) => b.url)).toEqual([
+        'https://allegrolokalnie.pl/',
+        'https://allegrolokalnie.pl/',
+        'https://allegrolokalnie.pl/',
+      ]);
+    });
   });
 });

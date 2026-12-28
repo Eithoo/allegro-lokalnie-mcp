@@ -15,13 +15,18 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import type { LokalnieAdapter } from '../adapters/lokalnie.js';
+import {
+  getHasMoreUpstream,
+  type LokalnieAdapter,
+  MAX_MULTI_QUERY_SUB_FETCH,
+} from '../adapters/lokalnie.js';
 import { DEFAULT_DOMAIN, DEFAULT_PAGE_SIZE, type LokalnieDomain, resolveSingleDomain } from '../config/domains.js';
 import type { LokalnieToolMode } from '../config/tool-mode.js';
-import { LokalnieWafError } from '../http/errors.js';
+import { LokalnieAuthError, LokalnieWafError } from '../http/errors.js';
 import {
   type BasicSearchResult,
   type BatchQueryBreakdown,
+  type ConvertedPriceFilter,
   ITEM_CONDITIONS,
   type NormalizedListingDetails,
   type NormalizedListingSummary,
@@ -34,12 +39,18 @@ import {
   SORT_OPTIONS,
   type TotalCountScope,
 } from '../types/domain.js';
-import { convertPriceExact, safeConvertPrice } from '../utils/currency.js';
+import {
+  convertPriceExact,
+  convertPriceFilter,
+  filterListingsByConvertedPrice,
+  safeConvertPrice,
+} from '../utils/currency.js';
 import {
   extractDomainFromUrl,
   filterListingKeywords,
   sortListingItems,
 } from '../utils/formatters.js';
+import { logger } from '../utils/logger.js';
 import {
   executeToolHandler,
   normalizeToolPrefix,
@@ -224,6 +235,86 @@ interface CompletedSubQuery {
   cappedItems: SearchListingEntry[];
 }
 
+function applyPostEnrichmentPriceBounds<
+  T extends { price: { amount: number | null; currency: string } },
+>(
+  listings: T[],
+  baseParams: Pick<SearchListingsParams<LokalnieDomain>, 'minPrice' | 'maxPrice' | 'currency'>,
+  priceFilter: ConvertedPriceFilter | undefined
+): T[] {
+  const effectivePriceFilter =
+    priceFilter ??
+    convertPriceFilter(baseParams.minPrice, baseParams.maxPrice, baseParams.currency, 'PLN');
+
+  const hasExplicitPriceBounds =
+    baseParams.minPrice !== undefined ||
+    baseParams.maxPrice !== undefined ||
+    effectivePriceFilter?.effectiveMinPrice !== undefined ||
+    effectivePriceFilter?.effectiveMaxPrice !== undefined;
+
+  let result = listings;
+  if (hasExplicitPriceBounds) {
+    result = result.filter((item) => item.price.amount !== null);
+  }
+  if (effectivePriceFilter?.effectiveMinPrice !== undefined) {
+    result = result.filter(
+      (item) =>
+        item.price.amount !== null && item.price.amount >= effectivePriceFilter.effectiveMinPrice!
+    );
+  }
+  if (effectivePriceFilter?.effectiveMaxPrice !== undefined) {
+    result = result.filter(
+      (item) =>
+        item.price.amount !== null && item.price.amount <= effectivePriceFilter.effectiveMaxPrice!
+    );
+  }
+  if (effectivePriceFilter) {
+    result = filterListingsByConvertedPrice(result, effectivePriceFilter);
+  }
+  return result;
+}
+
+async function enrichCandidatesSequentially(
+  adapter: LokalnieAdapter,
+  candidates: SearchListingEntry[],
+  resolvedDomain: LokalnieDomain
+): Promise<{
+  enriched: SearchListingEntry[];
+  partial: boolean;
+  wafError?: Record<string, unknown>;
+}> {
+  const enriched: SearchListingEntry[] = [];
+  let partial = false;
+  let wafError: Record<string, unknown> | undefined;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i]!;
+    try {
+      const detail = await adapter.getListingDetails(candidate.url, resolvedDomain);
+      enriched.push(detail);
+    } catch (error) {
+      if (error instanceof LokalnieAuthError) {
+        throw error;
+      }
+      if (error instanceof LokalnieWafError) {
+        partial = true;
+        wafError = error.toJSON();
+        logger.warn(
+          `WAF blocked detail enrichment at listing ${i + 1}/${candidates.length} (${candidate.id}); preserving remaining summaries.`
+        );
+        enriched.push(...candidates.slice(i));
+        break;
+      }
+      logger.warn(
+        `Failed to enrich listing ${candidate.id}: ${error instanceof Error ? error.message : String(error)}`
+      );
+      enriched.push(candidate);
+    }
+  }
+
+  return { enriched, partial, wafError };
+}
+
 async function executeSearchPipeline(
   adapter: LokalnieAdapter,
   options: {
@@ -256,6 +347,10 @@ async function executeSearchPipeline(
     excludeTerms?.some((t) => t.trim().length > 0) ||
       requireAllTerms?.some((t) => t.trim().length > 0)
   );
+  const needsPreEnrichmentFilter = Boolean(baseParams.includeDetails && hasKeywordFilters);
+  const phase1Params: Omit<SearchListingsParams<LokalnieDomain>, 'query' | 'limit'> =
+    needsPreEnrichmentFilter ? { ...baseParams, includeDetails: false } : baseParams;
+
   // 1 SSR page holds 60 items, so fetch up to 60 items when post-filtering by keywords.
   const fetchLimit = hasKeywordFilters
     ? Math.min(DEFAULT_PAGE_SIZE, Math.max(limit * 2, 20))
@@ -263,21 +358,21 @@ async function executeSearchPipeline(
 
   if (searchQueries.length <= 1) {
     const single = await adapter.searchListings({
-      ...baseParams,
+      ...phase1Params,
       query: searchQueries[0] ?? undefined,
       domain: resolvedDomain,
       offset,
       sortBy,
       limit: fetchLimit,
     });
-    let filtered = filterListingKeywords(single.listings, {
+    const titleFiltered = filterListingKeywords(single.listings, {
       excludeTerms,
       requireAllTerms,
     });
-    filtered = applyCurrencyNormalizationToListings(filtered, currency);
-    const sliced = filtered.slice(0, limit);
 
     if (!hasKeywordFilters) {
+      const normalized = applyCurrencyNormalizationToListings(titleFiltered, currency);
+      const sliced = normalized.slice(0, limit);
       return {
         ...single,
         listings: sliced,
@@ -287,33 +382,113 @@ async function executeSearchPipeline(
     }
 
     const effectiveFetchLimit = Math.min(fetchLimit, single.limit || fetchLimit);
+    const hasMore = getHasMoreUpstream(single);
+    const isWindowExhausted =
+      hasMore === false ||
+      (hasMore === undefined &&
+        single.totalCount <= effectiveFetchLimit &&
+        single.listings.length <= effectiveFetchLimit);
+
+    if (!needsPreEnrichmentFilter) {
+      const filtered = applyCurrencyNormalizationToListings(titleFiltered, currency);
+      const sliced = filtered.slice(0, limit);
+      const totalCountScope: TotalCountScope =
+        !single.partial &&
+        ((single.totalCountScope === 'filtered_exact' &&
+          single.listings.length >= single.totalCount) ||
+          (single.totalCountScope === undefined &&
+            offset === 0 &&
+            single.totalCount <= effectiveFetchLimit &&
+            single.listings.length <= effectiveFetchLimit &&
+            isWindowExhausted))
+          ? 'filtered_exact'
+          : 'filtered_window';
+
+      return {
+        ...single,
+        upstreamTotalCount: single.upstreamTotalCount ?? single.totalCount,
+        totalCount: filtered.length,
+        totalCountScope,
+        listings: sliced,
+        returnedCount: sliced.length,
+        limit,
+      };
+    }
+
+    // Two-phase enrichment: cap title-filtered candidates before detail fetches, then re-filter descriptions.
+    const candidates = titleFiltered.slice(0, limit);
+    let partial = Boolean(single.partial);
+    let wafError = single.wafError;
+    let enriched: SearchListingEntry[] = candidates;
+
+    if (!partial && candidates.length > 0) {
+      const phase2 = await enrichCandidatesSequentially(adapter, candidates, resolvedDomain);
+      enriched = phase2.enriched;
+      if (phase2.partial) {
+        partial = true;
+        wafError = phase2.wafError;
+      }
+    }
+
+    let postFiltered = filterListingKeywords(enriched, {
+      excludeTerms,
+      requireAllTerms,
+    });
+    postFiltered = applyPostEnrichmentPriceBounds(postFiltered, baseParams, single.priceFilter);
+    postFiltered = applyCurrencyNormalizationToListings(postFiltered, currency);
+
+    const postEnrichmentDropped = enriched.length - postFiltered.length;
+    const totalCount = Math.max(postFiltered.length, titleFiltered.length - postEnrichmentDropped);
     const totalCountScope: TotalCountScope =
-      !single.partial &&
+      !partial &&
+      titleFiltered.length <= candidates.length &&
+      postEnrichmentDropped === 0 &&
       ((single.totalCountScope === 'filtered_exact' &&
         single.listings.length >= single.totalCount) ||
         (single.totalCountScope === undefined &&
           offset === 0 &&
           single.totalCount <= effectiveFetchLimit &&
-          single.listings.length < effectiveFetchLimit))
+          single.listings.length <= effectiveFetchLimit &&
+          isWindowExhausted))
         ? 'filtered_exact'
         : 'filtered_window';
 
     return {
       ...single,
       upstreamTotalCount: single.upstreamTotalCount ?? single.totalCount,
-      totalCount: filtered.length,
+      totalCount,
       totalCountScope,
-      listings: sliced,
-      returnedCount: sliced.length,
+      ...(partial ? { partial: true } : {}),
+      ...(wafError ? { wafError } : {}),
+      listings: postFiltered,
+      returnedCount: postFiltered.length,
       limit,
     };
   }
 
-  // Avoid fetching unneeded detail pages when includeDetails + perQueryLimit are combined without keyword filters.
-  const subQueryFetchLimit =
-    baseParams.includeDetails && perQueryLimit !== undefined && !hasKeywordFilters
-      ? Math.min(fetchLimit, perQueryLimit)
-      : fetchLimit;
+  let subQueryFetchLimit: number;
+  if (offset > 0) {
+    if (perQueryLimit !== undefined && !hasKeywordFilters) {
+      subQueryFetchLimit = !baseParams.includeDetails
+        ? Math.min(MAX_MULTI_QUERY_SUB_FETCH, Math.max(offset + limit, perQueryLimit))
+        : Math.min(MAX_MULTI_QUERY_SUB_FETCH, offset + limit, perQueryLimit);
+    } else if (perQueryLimit !== undefined && hasKeywordFilters) {
+      subQueryFetchLimit = Math.min(
+        MAX_MULTI_QUERY_SUB_FETCH,
+        Math.max((offset + limit) * 2, perQueryLimit * 2, 20)
+      );
+    } else {
+      subQueryFetchLimit = Math.min(
+        MAX_MULTI_QUERY_SUB_FETCH,
+        hasKeywordFilters ? Math.max((offset + limit) * 2, 20) : offset + limit
+      );
+    }
+  } else {
+    subQueryFetchLimit =
+      baseParams.includeDetails && perQueryLimit !== undefined && !hasKeywordFilters
+        ? Math.min(fetchLimit, perQueryLimit)
+        : fetchLimit;
+  }
 
   const completedEntries: CompletedSubQuery[] = [];
   const breakdownByIndex = new Map<number, BatchQueryBreakdown>();
@@ -330,10 +505,10 @@ async function executeSearchPipeline(
 
     try {
       const subResult = await adapter.searchListings({
-        ...baseParams,
+        ...phase1Params,
         query: currentQuery,
         domain: resolvedDomain,
-        offset,
+        offset: 0,
         sortBy,
         limit: subQueryFetchLimit,
       });
@@ -447,15 +622,55 @@ async function executeSearchPipeline(
   }
 
   const sorted = sortListingItems(deduplicated, sortBy, currency);
-  const sliced = sorted.slice(0, limit);
+  const candidates = sorted.slice(offset, offset + limit);
 
-  for (const item of sliced) {
+  let finalListings: SearchListingEntry[] = candidates;
+  let postEnrichmentDropped = 0;
+
+  if (needsPreEnrichmentFilter && !partial && candidates.length > 0) {
+    const phase2 = await enrichCandidatesSequentially(adapter, candidates, resolvedDomain);
+    if (phase2.partial) {
+      partial = true;
+      wafError = phase2.wafError;
+    }
+    const existingPriceFilter = completedEntries.find(
+      (e) => e.result.priceFilter !== undefined
+    )?.result.priceFilter;
+    let postFiltered = filterListingKeywords(phase2.enriched, {
+      excludeTerms,
+      requireAllTerms,
+    });
+    postFiltered = applyPostEnrichmentPriceBounds(postFiltered, baseParams, existingPriceFilter);
+    postFiltered = applyCurrencyNormalizationToListings(postFiltered, currency);
+    postEnrichmentDropped = phase2.enriched.length - postFiltered.length;
+    finalListings = postFiltered;
+  }
+
+  for (const item of finalListings) {
     const key = getListingCompositeKey(item, resolvedDomain);
     const originIdx = listingOriginQueryIndex.get(key);
     if (originIdx !== undefined) {
       const entry = breakdownByIndex.get(originIdx);
       if (entry) {
         entry.returnedCount += 1;
+      }
+    }
+  }
+
+  if (postEnrichmentDropped > 0) {
+    const keptKeys = new Set(
+      finalListings.map((item) => getListingCompositeKey(item, resolvedDomain))
+    );
+    for (const candidate of candidates) {
+      const key = getListingCompositeKey(candidate, resolvedDomain);
+      if (!keptKeys.has(key)) {
+        const originIdx = listingOriginQueryIndex.get(key);
+        if (originIdx !== undefined) {
+          const entry = breakdownByIndex.get(originIdx);
+          if (entry) {
+            entry.matchedCount = Math.max(entry.returnedCount, entry.matchedCount - 1);
+          }
+        }
       }
     }
   }
@@ -470,13 +685,17 @@ async function executeSearchPipeline(
       }
   );
 
-  const allMatchedDeduplicatedCount =
+  const rawAllMatchedDeduplicatedCount =
     perQueryLimit !== undefined
       ? deduplicateListings(
           completedEntries.flatMap((e) => e.matchedItems),
           resolvedDomain
         ).length
       : deduplicated.length;
+  const allMatchedDeduplicatedCount = Math.max(
+    finalListings.length,
+    rawAllMatchedDeduplicatedCount - postEnrichmentDropped
+  );
 
   const anyClientSideFiltered =
     hasKeywordFilters || completedEntries.some((e) => e.result.totalCountScope !== undefined);
@@ -486,13 +705,24 @@ async function executeSearchPipeline(
     0
   );
 
+  const hadUnenrichedOrDropped =
+    needsPreEnrichmentFilter &&
+    (deduplicated.length > candidates.length || postEnrichmentDropped > 0);
+  const hadPerQueryTruncation = completedEntries.some(
+    (e) => e.cappedItems.length < e.matchedItems.length
+  );
+
   const allSubQueriesExact =
     !partial &&
+    !hadUnenrichedOrDropped &&
+    !hadPerQueryTruncation &&
+    offset + limit <= MAX_MULTI_QUERY_SUB_FETCH &&
     completedEntries.every((entry) => {
       const sub = entry.result;
       if (sub.partial) {
         return false;
       }
+      const subHasMore = getHasMoreUpstream(sub);
       const effectiveSubLimit = Math.min(subQueryFetchLimit, sub.limit || subQueryFetchLimit);
       if (sub.totalCountScope === 'filtered_exact') {
         return sub.listings.length >= sub.totalCount;
@@ -500,10 +730,15 @@ async function executeSearchPipeline(
       if (sub.totalCountScope === 'filtered_window') {
         return false;
       }
+      const subWindowExhausted =
+        subHasMore === false ||
+        (subHasMore === undefined &&
+          sub.totalCount <= effectiveSubLimit &&
+          sub.listings.length <= effectiveSubLimit);
       return (
-        offset === 0 &&
         sub.totalCount <= effectiveSubLimit &&
-        sub.listings.length < effectiveSubLimit
+        sub.listings.length <= effectiveSubLimit &&
+        subWindowExhausted
       );
     });
 
@@ -537,7 +772,7 @@ async function executeSearchPipeline(
           totalCountScope: allSubQueriesExact ? 'filtered_exact' : 'filtered_window',
         }
       : {}),
-    returnedCount: sliced.length,
+    returnedCount: finalListings.length,
     offset,
     limit,
     ...(resolvedCategoryId !== undefined ? { resolvedCategoryId } : {}),
@@ -553,7 +788,7 @@ async function executeSearchPipeline(
         }
       : {}),
     queryBreakdown,
-    listings: sliced,
+    listings: finalListings,
   };
 }
 
@@ -580,7 +815,9 @@ export function registerSearchTools(
           .array(z.string().min(1))
           .max(10)
           .optional()
-          .describe('Batch multiple search queries into a single deduplicated result set'),
+          .describe(
+            'Batch multiple search queries into a single deduplicated result set (bounded single-pass ceiling: offset + limit <= 120 per sub-query; switch to single-query pagination or narrower queries for deeper paging)'
+          ),
         per_query_limit: z
           .number()
           .int()
@@ -609,7 +846,9 @@ export function registerSearchTools(
         exclude_terms: z
           .array(z.string().min(1))
           .optional()
-          .describe('Drop listings matching any whole token/phrase in the listing title'),
+          .describe(
+            'Drop listings matching any whole token/phrase in the listing title (basic search parses SSR cards without descriptions; use search_listings with include_details=true to filter descriptions)'
+          ),
         require_all_terms: z
           .array(z.string().min(1))
           .optional()
@@ -622,7 +861,14 @@ export function registerSearchTools(
           .union([z.number(), z.string()])
           .optional()
           .describe('Optional Polish city name or slug (e.g. "Warszawa", "krakow")'),
-        offset: z.number().int().min(0).default(0).describe('Pagination offset (default: 0)'),
+        offset: z
+          .number()
+          .int()
+          .min(0)
+          .default(0)
+          .describe(
+            'Pagination offset (default: 0; for batched queries[], bounded single-pass ceiling is offset + limit <= 120 per sub-query)'
+          ),
         sort_by: z
           .enum(SORT_OPTIONS)
           .default('newest')
@@ -692,7 +938,9 @@ export function registerSearchTools(
             .array(z.string().min(1))
             .max(10)
             .optional()
-            .describe('Batch multiple queries into one deduplicated result set'),
+            .describe(
+              'Batch multiple queries into one deduplicated result set (bounded single-pass ceiling: offset + limit <= 120 per sub-query; switch to single-query pagination or narrower queries for deeper paging)'
+            ),
           per_query_limit: z
             .number()
             .int()
@@ -729,7 +977,14 @@ export function registerSearchTools(
             .describe('Max images per listing when include_images=true (1-10, default: 2)'),
           sort_by: z.enum(SORT_OPTIONS).default('newest').describe('Sorting order'),
           limit: z.number().int().min(1).max(50).default(20).describe('Max results (1-50, default: 20)'),
-          offset: z.number().int().min(0).default(0).describe('Pagination offset (default: 0)'),
+          offset: z
+            .number()
+            .int()
+            .min(0)
+            .default(0)
+            .describe(
+              'Pagination offset (default: 0; for batched queries[], bounded single-pass ceiling is offset + limit <= 120 per sub-query)'
+            ),
           category: z
             .union([z.number(), z.string()])
             .optional()
@@ -753,7 +1008,9 @@ export function registerSearchTools(
           exclude_terms: z
             .array(z.string().min(1))
             .optional()
-            .describe('Drop listings containing any whole term/phrase in title or description'),
+            .describe(
+              'Drop listings containing any whole term/phrase in the listing title (and also in the description when include_details=true)'
+            ),
           require_all_terms: z
             .array(z.string().min(1))
             .optional()
@@ -883,11 +1140,25 @@ export function registerSearchTools(
         const details = await adapter.getListingDetails(listing_id, effectiveDomain);
 
         if (include_images) {
-          const imageBlocks = await adapter.fetchListingImageBlocks([details], {
-            maxImagesPerListing: max_images,
-            maxTotalImages: max_images,
-          });
-          return withExtraContent(details, imageBlocks);
+          try {
+            const imageBlocks = await adapter.fetchListingImageBlocks([details], {
+              maxImagesPerListing: max_images,
+              maxTotalImages: max_images,
+            });
+            return withExtraContent(details, imageBlocks);
+          } catch (error) {
+            if (error instanceof LokalnieWafError) {
+              logger.warn(
+                `WAF blocked image download for listing ${details.id}; returning partial details without images.`
+              );
+              return {
+                ...details,
+                partial: true,
+                wafError: error.toJSON(),
+              };
+            }
+            throw error;
+          }
         }
 
         return details;

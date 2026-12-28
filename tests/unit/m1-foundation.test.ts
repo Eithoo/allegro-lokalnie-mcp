@@ -27,6 +27,7 @@ import {
   convertPrice,
   convertPriceExact,
   convertPriceFilter,
+  convertPriceFloor,
   filterListingsByConvertedPrice,
   isSupportedCurrency,
   normalizeCurrencyCode,
@@ -216,7 +217,31 @@ describe('Milestone 1 Foundation', () => {
 
       expect(convertPriceExact(100, 'PLN', 'PLN')).toBe(100);
       expect(convertPrice(0, 'PLN', 'EUR')).toBe(0);
+      expect(convertPriceFloor(0, 'PLN', 'EUR')).toBe(0);
+      expect(convertPriceFloor(100, 'PLN', 'PLN')).toBe(100);
+      expect(convertPriceFloor(100, 'EUR', 'PLN')).toBe(429);
+      expect(convertPriceFloor(0.1, 'EUR', 'PLN')).toBe(0);
+      expect(() => convertPriceFloor(-5, 'EUR', 'PLN')).toThrow(LokalnieError);
       expect(safeConvertPrice(null, 'PLN', 'EUR')).toBeNull();
+    });
+
+    it('widens converted lower bound with convertPriceFloor for tight equal min/max ranges', () => {
+      // 100 EUR / 0.233 = 429.1845... PLN -> floor 429, ceil 430
+      const tightFilter = convertPriceFilter(100, 100, 'EUR', 'PLN');
+      expect(tightFilter).toEqual({
+        originalMinPrice: 100,
+        originalMaxPrice: 100,
+        originalCurrency: 'EUR',
+        effectiveMinPrice: 429,
+        effectiveMaxPrice: 430,
+        targetCurrency: 'PLN',
+        isConverted: true,
+      });
+
+      // Exact range with custom rate (1 EUR = 0.25 PLN -> 100 EUR = 400 PLN)
+      const exactFilter = convertPriceFilter(100, 100, 'EUR', 'PLN', { EUR: 0.25 });
+      expect(exactFilter?.effectiveMinPrice).toBe(400);
+      expect(exactFilter?.effectiveMaxPrice).toBe(400);
     });
 
     it('honors LOKALNIE_EXCHANGE_RATES_JSON env overrides and ignores invalid JSON', () => {

@@ -5,9 +5,18 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { LokalnieAdapter } from '../../src/adapters/lokalnie.js';
+import {
+  getHasMoreUpstream,
+  LokalnieAdapter,
+  MAX_MULTI_QUERY_SUB_FETCH,
+} from '../../src/adapters/lokalnie.js';
 import { LokalnieHttpClient, type HttpRequester } from '../../src/http/client.js';
-import { LokalnieAuthError, LokalnieWafError } from '../../src/http/errors.js';
+import {
+  LokalnieApiError,
+  LokalnieAuthError,
+  LokalnieError,
+  LokalnieWafError,
+} from '../../src/http/errors.js';
 import { registerSearchTools } from '../../src/tools/search.tools.js';
 import type { BasicSearchResult, NormalizedSearchResult } from '../../src/types/domain.js';
 
@@ -26,7 +35,7 @@ function buildSyntheticSearchHtml(options: {
     id: string;
     slug?: string;
     title: string;
-    pricePln: number;
+    pricePln: number | null;
     promoted?: boolean;
     business?: boolean;
     delivery?: boolean;
@@ -48,12 +57,13 @@ function buildSyntheticSearchHtml(options: {
           ? 'mlc-itembox__offer-type--classified'
           : 'mlc-itembox__offer-type--buy_now';
       const offerTypeLabel = item.delivery === false ? 'Ogłoszenie' : 'Kup teraz';
+      const priceText = item.pricePln === null ? 'Zamiana' : `${item.pricePln} zł`;
       return `
         <article class="mlc-itembox__container">
           <a class="mlc-card" href="https://allegrolokalnie.pl/oferta/${slug}" data-card-analytics-click="${item.id}">
             <h3 class="mlc-itembox__title${item.promoted ? ' mlc-itembox__title--promoting' : ''}">${item.title}</h3>
             <span class="mlc-itembox__offer-type ${offerTypeClass}">${offerTypeLabel}</span>
-            <div class="mlc-itembox__price"><span class="ml-offer-price">${item.pricePln} zł</span></div>
+            <div class="mlc-itembox__price"><span class="ml-offer-price">${priceText}</span></div>
             <div class="mlc-itembox__location">Warszawa</div>
             ${item.business ? '<span class="ml-badges__badge">Firma</span>' : ''}
             ${item.promoted ? '<button class="mlc-itembox__promoted-button">Promowane</button>' : ''}
@@ -1099,5 +1109,1168 @@ describe('Milestone 3 — LokalnieAdapter & 6 Zero-Auth Search Tools', () => {
       await client.close().catch(() => undefined);
       await server.close().catch(() => undefined);
     }
+  });
+
+  it('tracks hasMoreUpstream via WeakMap without extra result fields and raises internal limit clamp to 120', async () => {
+    expect(MAX_MULTI_QUERY_SUB_FETCH).toBe(120);
+    const page1Items = Array.from({ length: 60 }, (_, idx) => ({
+      id: `cap-1-${idx + 1}`,
+      title: `ThinkPad Item ${idx + 1}`,
+      pricePln: 500 + idx,
+    }));
+    const page2Items = Array.from({ length: 60 }, (_, idx) => ({
+      id: `cap-2-${idx + 1}`,
+      title: `ThinkPad Item ${61 + idx}`,
+      pricePln: 600 + idx,
+    }));
+
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const page = Number((opts.searchParams as Record<string, unknown> | undefined)?.page ?? 1);
+      return {
+        statusCode: 200,
+        headers: {},
+        body: buildSyntheticSearchHtml({
+          totalCount: 120,
+          hasNextPage: page === 1,
+          page,
+          items: page === 1 ? page1Items : page2Items,
+        }),
+      };
+    });
+
+    const adapter = new LokalnieAdapter({ httpClient: createClient(requester) });
+    const res = await adapter.searchListings({ query: 'thinkpad', limit: 120 });
+
+    expect(res.limit).toBe(120);
+    expect(res.returnedCount).toBe(120);
+    expect(getHasMoreUpstream(res)).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(res, 'hasMoreUpstream')).toBe(false);
+  });
+
+  it('drops price.amount === null listings when explicit or converted price bounds are set while keeping them without bounds', async () => {
+    const html = buildSyntheticSearchHtml({
+      totalCount: 4,
+      hasNextPage: false,
+      items: [
+        { id: 'free-1', slug: 'free-1', title: 'ThinkPad Zamiana', pricePln: null },
+        { id: 'paid-1', slug: 'paid-1', title: 'ThinkPad 100', pricePln: 100 },
+        { id: 'paid-2', slug: 'paid-2', title: 'ThinkPad 500', pricePln: 500 },
+        { id: 'paid-3', slug: 'paid-3', title: 'ThinkPad 900', pricePln: 900 },
+      ],
+    });
+
+    const requester = vi.fn<HttpRequester>().mockResolvedValue({
+      statusCode: 200,
+      headers: {},
+      body: html,
+    });
+    const adapter = new LokalnieAdapter({ httpClient: createClient(requester) });
+
+    // Without price bounds (even with target currency conversion), amount === null stays
+    const unbounded = await adapter.searchListings({
+      query: 'thinkpad',
+      currency: 'EUR',
+      limit: 10,
+    });
+    expect(unbounded.listings.map((l) => l.id)).toEqual(['free-1', 'paid-1', 'paid-2', 'paid-3']);
+
+    // minPrice: 0 in PLN drops amount === null
+    const minZeroPln = await adapter.searchListings({
+      query: 'thinkpad',
+      minPrice: 0,
+      limit: 10,
+    });
+    expect(minZeroPln.listings.map((l) => l.id)).toEqual(['paid-1', 'paid-2', 'paid-3']);
+    expect(minZeroPln.totalCount).toBe(3);
+    expect(minZeroPln.upstreamTotalCount).toBe(4);
+
+    // maxPrice in PLN drops amount === null
+    const maxOnlyPln = await adapter.searchListings({
+      query: 'thinkpad',
+      maxPrice: 500,
+      limit: 10,
+    });
+    expect(maxOnlyPln.listings.map((l) => l.id)).toEqual(['paid-1', 'paid-2']);
+
+    // minPrice: 0 with foreign currency drops amount === null
+    const minZeroEur = await adapter.searchListings({
+      query: 'thinkpad',
+      minPrice: 0,
+      currency: 'EUR',
+      limit: 10,
+    });
+    expect(minZeroEur.listings.map((l) => l.id)).toEqual(['paid-1', 'paid-2', 'paid-3']);
+  });
+
+  it('rejects non-empty regionId in searchListings with INVALID_PARAMETERS', async () => {
+    const requester = vi.fn<HttpRequester>();
+    const adapter = new LokalnieAdapter({ httpClient: createClient(requester) });
+
+    await expect(
+      adapter.searchListings({ query: 'thinkpad', regionId: 14 })
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof LokalnieError && err.code === 'INVALID_PARAMETERS'
+    );
+    await expect(
+      adapter.searchListings({ query: 'thinkpad', regionId: 'mazowieckie' })
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof LokalnieError && err.code === 'INVALID_PARAMETERS'
+    );
+    expect(requester).not.toHaveBeenCalled();
+  });
+
+  it('deduplicates repeated listing IDs across pages in both searchListings and getSellerListings', async () => {
+    const searchPage1 = buildSyntheticSearchHtml({
+      totalCount: 4,
+      hasNextPage: true,
+      page: 1,
+      items: [
+        ...Array.from({ length: 59 }, (_, idx) => ({
+          id: `s-${idx + 1}`,
+          title: `Item ${idx + 1}`,
+          pricePln: 100 + idx,
+        })),
+        { id: 'dup-slot', title: 'Promoted Shifted Item', pricePln: 200, promoted: true },
+      ],
+    });
+    const searchPage2 = buildSyntheticSearchHtml({
+      totalCount: 4,
+      hasNextPage: false,
+      page: 2,
+      items: [
+        { id: 'dup-slot', title: 'Promoted Shifted Item', pricePln: 200 },
+        { id: 's-61', title: 'Item 61', pricePln: 300 },
+      ],
+    });
+
+    const sellerPage1 = buildSyntheticSearchHtml({
+      totalCount: 61,
+      hasNextPage: true,
+      page: 1,
+      items: [
+        ...Array.from({ length: 59 }, (_, idx) => ({
+          id: `u-${idx + 1}`,
+          title: `Seller Item ${idx + 1}`,
+          pricePln: 100 + idx,
+        })),
+        { id: 'seller-dup', title: 'Seller Shifted Item', pricePln: 250 },
+      ],
+    });
+    const sellerPage2 = buildSyntheticSearchHtml({
+      totalCount: 61,
+      hasNextPage: false,
+      page: 2,
+      items: [
+        { id: 'seller-dup', title: 'Seller Shifted Item', pricePln: 250 },
+        { id: 'u-61', title: 'Seller Item 61', pricePln: 350 },
+      ],
+    });
+
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      const page = Number((opts.searchParams as Record<string, unknown> | undefined)?.page ?? 1);
+      if (url.includes('/uzytkownik/')) {
+        return { statusCode: 200, headers: {}, body: page === 1 ? sellerPage1 : sellerPage2 };
+      }
+      return { statusCode: 200, headers: {}, body: page === 1 ? searchPage1 : searchPage2 };
+    });
+
+    const adapter = new LokalnieAdapter({ httpClient: createClient(requester) });
+
+    const searchRes = await adapter.searchListings({ query: 'item', limit: 70 });
+    const searchIds = searchRes.listings.map((l) => l.id);
+    expect(searchIds).toHaveLength(61);
+    expect(searchIds.filter((id) => id === 'dup-slot')).toHaveLength(1);
+
+    const sellerRes = await adapter.getSellerListings({
+      userId: 'polo08',
+      offset: 58,
+      limit: 5,
+    });
+    const sellerIds = sellerRes.listings.map((l) => l.id);
+    expect(sellerIds).toEqual(['u-59', 'seller-dup', 'u-61']);
+  });
+
+  it('uses BinaryId! in COMPANY_DETAILS_QUERY, resolves seller UUID from first offer, handles GraphQL errors, rethrows WAF, and degrades cleanly on 404 offer page', async () => {
+    const sellerHtml = await readFixture('uzytkownik-listings.html');
+    const offerHtml = await readFixture('oferta-buy-now.html');
+    const sellerUuid = '539c6829-5e0a-4451-9f67-ee83de9a329d';
+
+    const graphqlCalls: Array<{ query: string; variables: Record<string, unknown> }> = [];
+    let scenario: 'success' | 'gql_errors' | 'offer_404' | 'offer_waf' | 'gql_waf' = 'success';
+
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/uzytkownik/')) {
+        return { statusCode: 200, headers: {}, body: sellerHtml };
+      }
+      if (url.includes('/oferta/')) {
+        if (scenario === 'offer_404') {
+          throw new LokalnieApiError('Not found', 404, url, 'Not found');
+        }
+        if (scenario === 'offer_waf') {
+          throw new LokalnieWafError(url, 429, 'Blocked', 30_000);
+        }
+        return { statusCode: 200, headers: {}, body: offerHtml };
+      }
+      if (url.endsWith('/mobile_api')) {
+        const body = JSON.parse(String(opts.body ?? '{}')) as {
+          query: string;
+          variables: Record<string, unknown>;
+        };
+        graphqlCalls.push(body);
+        if (scenario === 'gql_waf') {
+          throw new LokalnieWafError(url, 429, 'Blocked', 30_000);
+        }
+        if (scenario === 'gql_errors') {
+          return {
+            statusCode: 200,
+            headers: {},
+            body: JSON.stringify({
+              data: { userCompanyInfo: { name: 'Should Be Ignored' } },
+              errors: [{ message: 'Variable $userId invalid' }],
+            }),
+          };
+        }
+        return {
+          statusCode: 200,
+          headers: {},
+          body: JSON.stringify({
+            data: {
+              userCompanyInfo: {
+                name: 'Example Sp. z o.o.',
+                nip: '1234567890',
+                city: 'Warszawa',
+              },
+            },
+          }),
+        };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const adapter = new LokalnieAdapter({ httpClient: createClient(requester) });
+    const prevLogLevel = process.env.LOKALNIE_LOG_LEVEL;
+    process.env.LOKALNIE_LOG_LEVEL = 'warn';
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    try {
+      // 1. Username handle resolves seller UUID from first offer and sends BinaryId!
+      scenario = 'success';
+      const okRes = await adapter.getSellerListings({
+        userId: 'polo08',
+        includeCompanyInfo: true,
+      });
+      expect(okRes.listings).toHaveLength(4);
+      expect(okRes.sellerCompanyInfo).toMatchObject({ name: 'Example Sp. z o.o.', nip: '1234567890' });
+      expect(graphqlCalls[0]?.query).toContain('$userId: BinaryId!');
+      expect(graphqlCalls[0]?.variables).toEqual({ userId: sellerUuid });
+
+      // 2. Direct UUID handle skips offer fetch and passes UUID directly
+      graphqlCalls.length = 0;
+      const directUuidRes = await adapter.getSellerListings({
+        userId: sellerUuid,
+        includeCompanyInfo: true,
+      });
+      expect(directUuidRes.sellerCompanyInfo).toMatchObject({ name: 'Example Sp. z o.o.' });
+      expect(graphqlCalls[0]?.variables).toEqual({ userId: sellerUuid });
+
+      // 3. GraphQL errors log warning and do NOT assign sellerCompanyInfo
+      scenario = 'gql_errors';
+      stderrSpy.mockClear();
+      const errRes = await adapter.getSellerListings({
+        userId: 'polo08',
+        includeCompanyInfo: true,
+      });
+      expect(errRes.listings).toHaveLength(4);
+      expect(errRes.sellerCompanyInfo).toBeUndefined();
+      expect(stderrSpy.mock.calls.map((c) => String(c[0])).join('')).toContain(
+        'CompanyDetails GraphQL errors'
+      );
+
+      // 4. 404 on first offer page logs warning and degrades gracefully without company info
+      scenario = 'offer_404';
+      stderrSpy.mockClear();
+      const notFoundRes = await adapter.getSellerListings({
+        userId: 'polo08',
+        includeCompanyInfo: true,
+      });
+      expect(notFoundRes.listings).toHaveLength(4);
+      expect(notFoundRes.sellerCompanyInfo).toBeUndefined();
+      expect(stderrSpy.mock.calls.map((c) => String(c[0])).join('')).toContain(
+        'Failed to retrieve CompanyDetails'
+      );
+
+      // 5. WAF during offer UUID resolution rethrows
+      scenario = 'offer_waf';
+      await expect(
+        adapter.getSellerListings({ userId: 'polo08', includeCompanyInfo: true })
+      ).rejects.toThrow(LokalnieWafError);
+
+      // 6. WAF during CompanyDetails /mobile_api rethrows
+      scenario = 'gql_waf';
+      await expect(
+        adapter.getSellerListings({ userId: sellerUuid, includeCompanyInfo: true })
+      ).rejects.toThrow(LokalnieWafError);
+    } finally {
+      stderrSpy.mockRestore();
+      if (prevLogLevel === undefined) {
+        delete process.env.LOKALNIE_LOG_LEVEL;
+      } else {
+        process.env.LOKALNIE_LOG_LEVEL = prevLogLevel;
+      }
+    }
+  });
+
+  it('throws UPSTREAM_API_ERROR on GraphQL errors in suggestLocationsAndCategories without caching failures', async () => {
+    const citiesJson = await readFixture('graphql-cities-suggestions.json');
+    const searchJson = await readFixture('graphql-search-suggestions.json');
+
+    let failCities = true;
+    let failSearch = false;
+
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const body = JSON.parse(String(opts.body ?? '{}')) as { operationName?: string };
+      if (body.operationName === 'citiesSuggestions') {
+        if (failCities) {
+          return {
+            statusCode: 200,
+            headers: {},
+            body: JSON.stringify({ errors: [{ message: 'Temporary city resolver error' }] }),
+          };
+        }
+        return { statusCode: 200, headers: {}, body: citiesJson };
+      }
+      if (body.operationName === 'searchSuggestions') {
+        if (failSearch) {
+          return {
+            statusCode: 200,
+            headers: {},
+            body: JSON.stringify({ errors: [{ message: 'Temporary search resolver error' }] }),
+          };
+        }
+        return { statusCode: 200, headers: {}, body: searchJson };
+      }
+      throw new Error(`Unexpected operation: ${String(body.operationName)}`);
+    });
+
+    const adapter = new LokalnieAdapter({ httpClient: createClient(requester) });
+
+    // 1. citiesSuggestions error throws UPSTREAM_API_ERROR and is not cached
+    await expect(adapter.suggestLocationsAndCategories('Warsz')).rejects.toSatisfy(
+      (err: unknown) => err instanceof LokalnieError && err.code === 'UPSTREAM_API_ERROR'
+    );
+
+    // 2. searchSuggestions error throws UPSTREAM_API_ERROR and prevents caching both caches
+    failCities = false;
+    failSearch = true;
+    await expect(adapter.suggestLocationsAndCategories('Warsz')).rejects.toSatisfy(
+      (err: unknown) => err instanceof LokalnieError && err.code === 'UPSTREAM_API_ERROR'
+    );
+
+    // 3. Subsequent retry succeeds cleanly and caches only after full success
+    failSearch = false;
+    const ok = await adapter.suggestLocationsAndCategories('Warsz');
+    expect(ok.locations.length).toBeGreaterThan(0);
+    expect(ok.categories.length).toBeGreaterThan(0);
+
+    const callsBeforeCached = requester.mock.calls.length;
+    const cached = await adapter.suggestLocationsAndCategories('Warsz');
+    expect(cached).toEqual(ok);
+    expect(requester.mock.calls.length).toBe(callsBeforeCached);
+  });
+
+  it('paginates multi-query searches with offset > 0 without skipping items and enforces sub-query fetch limits', async () => {
+    const htmlByQuery: Record<string, string> = {
+      alpha: buildSyntheticSearchHtml({
+        totalCount: 4,
+        hasNextPage: false,
+        items: [
+          { id: 'a-1', slug: 'a-1', title: 'Alpha 100', pricePln: 100 },
+          { id: 'a-2', slug: 'a-2', title: 'Alpha 300', pricePln: 300 },
+          { id: 'a-3', slug: 'a-3', title: 'Alpha 500', pricePln: 500 },
+          { id: 'a-4', slug: 'a-4', title: 'Alpha 700', pricePln: 700 },
+        ],
+      }),
+      beta: buildSyntheticSearchHtml({
+        totalCount: 4,
+        hasNextPage: false,
+        items: [
+          { id: 'b-1', slug: 'b-1', title: 'Beta 200', pricePln: 200 },
+          { id: 'b-2', slug: 'b-2', title: 'Beta 400', pricePln: 400 },
+          { id: 'b-3', slug: 'b-3', title: 'Beta 600', pricePln: 600 },
+          { id: 'b-4', slug: 'b-4', title: 'Beta 800', pricePln: 800 },
+        ],
+      }),
+    };
+
+    const offerRequests: string[] = [];
+    const searchPagesRequested: Array<{ query: string; page: number }> = [];
+
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/oferta/')) {
+        const slug = url.split('/oferta/')[1]!;
+        offerRequests.push(slug);
+        return {
+          statusCode: 200,
+          headers: {},
+          body: `<html><head><link rel="canonical" href="https://allegrolokalnie.pl/oferta/${slug}" /></head><body><h1>${slug}</h1><div data-offer-analytics='{"offerId":"${slug}","offer_type":"buy_now"}'></div><span class="ml-offer-price">100 zł</span><div class="mlc-offer__description"><p>OK</p></div></body></html>`,
+        };
+      }
+      const q = decodeURIComponent(url.split('/oferty/q/')[1] ?? '');
+      const page = Number((opts.searchParams as Record<string, unknown> | undefined)?.page ?? 1);
+      searchPagesRequested.push({ query: q, page });
+      return { statusCode: 200, headers: {}, body: htmlByQuery[q]! };
+    });
+
+    const adapter = new LokalnieAdapter({ httpClient: createClient(requester) });
+    const searchSpy = vi.spyOn(adapter, 'searchListings');
+
+    const server = new McpServer({ name: 'multi-offset-test', version: '0.1.0' });
+    registerSearchTools(server, adapter, { mode: 'full' });
+    const [cT, sT] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'multi-offset-client', version: '0.1.0' });
+    await Promise.all([server.connect(sT), client.connect(cT)]);
+
+    try {
+      // 1. Disjoint page 1 (offset=0, limit=3) and page 2 (offset=3, limit=3) across sorted merged results
+      const page1Res = await client.callTool({
+        name: 'search_listings_basic',
+        arguments: {
+          queries: ['alpha', 'beta'],
+          sort_by: 'price_asc',
+          offset: 0,
+          limit: 3,
+        },
+      });
+      const page1Body = JSON.parse(
+        (page1Res.content as Array<{ text: string }>)[0]!.text
+      ) as BasicSearchResult;
+      expect(page1Body.listings.map((l) => l.id)).toEqual(['a-1', 'b-1', 'a-2']);
+
+      searchSpy.mockClear();
+      searchPagesRequested.length = 0;
+
+      const page2Res = await client.callTool({
+        name: 'search_listings_basic',
+        arguments: {
+          queries: ['alpha', 'beta'],
+          sort_by: 'price_asc',
+          offset: 3,
+          limit: 3,
+        },
+      });
+      const page2Body = JSON.parse(
+        (page2Res.content as Array<{ text: string }>)[0]!.text
+      ) as BasicSearchResult;
+      expect(page2Body.listings.map((l) => l.id)).toEqual(['b-2', 'a-3', 'b-3']);
+      expect(page2Body.returnedCount).toBe(3);
+      expect(page2Body.queryBreakdown).toEqual([
+        { query: 'alpha', status: 'ok', upstreamTotalCount: 4, matchedCount: 4, returnedCount: 1 },
+        { query: 'beta', status: 'ok', upstreamTotalCount: 4, matchedCount: 4, returnedCount: 2 },
+      ]);
+      // Sub-queries always start at offset 0 and fetch offset + limit = 6
+      expect(searchSpy).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ query: 'alpha', offset: 0, limit: 6 })
+      );
+      expect(searchSpy).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ query: 'beta', offset: 0, limit: 6 })
+      );
+      expect(searchPagesRequested.every((r) => r.page === 1)).toBe(true);
+
+      // 2. per_query_limit with offset > 0: include_details=false uses max(offset+limit, per_query_limit)
+      searchSpy.mockClear();
+      const noDetailsPerQuery = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          queries: ['alpha', 'beta'],
+          per_query_limit: 4,
+          offset: 1,
+          limit: 2,
+          include_details: false,
+        },
+      });
+      expect(noDetailsPerQuery.isError).toBeFalsy();
+      expect(searchSpy).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ query: 'alpha', offset: 0, limit: 4 })
+      );
+
+      // 3. per_query_limit with offset > 0: include_details=true caps at min(offset+limit, per_query_limit)
+      searchSpy.mockClear();
+      offerRequests.length = 0;
+      const withDetailsPerQuery = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          queries: ['alpha', 'beta'],
+          per_query_limit: 2,
+          offset: 2,
+          limit: 2,
+          include_details: true,
+        },
+      });
+      expect(withDetailsPerQuery.isError).toBeFalsy();
+      expect(searchSpy).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ query: 'alpha', offset: 0, limit: 2, includeDetails: true })
+      );
+      expect(offerRequests).toHaveLength(4);
+    } finally {
+      await client.close().catch(() => undefined);
+      await server.close().catch(() => undefined);
+    }
+  });
+
+  it('catches LokalnieWafError during get_listing_details image downloads and returns partial details', async () => {
+    const offerHtml = await readFixture('oferta-buy-now.html');
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/oferta/')) {
+        return { statusCode: 200, headers: {}, body: offerHtml };
+      }
+      if (url.includes('a.allegroimg.com')) {
+        return { statusCode: 429, headers: { 'retry-after': '30' }, body: 'allegrocaptcha' };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const server = new McpServer({ name: 'detail-img-waf-test', version: '0.1.0' });
+    const adapter = new LokalnieAdapter({ httpClient: createClient(requester) });
+    registerSearchTools(server, adapter, { mode: 'full' });
+    const [cT, sT] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'detail-img-waf-client', version: '0.1.0' });
+    await Promise.all([server.connect(sT), client.connect(cT)]);
+
+    try {
+      const res = await client.callTool({
+        name: 'get_listing_details',
+        arguments: {
+          listing_id: 'lenovo-thinkpad-t450s-14-hd-i55200u-12gb-ram-sd-256gb',
+          include_images: true,
+          max_images: 2,
+        },
+      });
+      expect(res.isError).toBeFalsy();
+      const body = JSON.parse((res.content as Array<{ text: string }>)[0]!.text) as {
+        id: string;
+        title: string;
+        partial?: boolean;
+        wafError?: Record<string, unknown>;
+      };
+      expect(body.id).toBe('c6b1ec25-ecd6-4736-a1bd-8ef073c6e1c0');
+      expect(body.title).toContain('LENOVO Thinkpad T450s');
+      expect(body.partial).toBe(true);
+      expect(body.wafError).toMatchObject({
+        code: 'LOKALNIE_WAF_BLOCKED',
+        statusCode: 429,
+      });
+
+      // Non-WAF errors during image fetch still rethrow as tool errors
+      const nonWafServer = new McpServer({ name: 'detail-img-err-test', version: '0.1.0' });
+      const nonWafAdapter = new LokalnieAdapter({
+        httpClient: createClient(
+          vi.fn<HttpRequester>().mockResolvedValue({ statusCode: 200, headers: {}, body: offerHtml })
+        ),
+      });
+      vi.spyOn(nonWafAdapter, 'fetchListingImageBlocks').mockRejectedValueOnce(
+        new LokalnieError('Unexpected image decode failure', 'UPSTREAM_API_ERROR')
+      );
+      registerSearchTools(nonWafServer, nonWafAdapter, { mode: 'full' });
+      const [ecT, esT] = InMemoryTransport.createLinkedPair();
+      const errClient = new Client({ name: 'detail-img-err-client', version: '0.1.0' });
+      await Promise.all([nonWafServer.connect(esT), errClient.connect(ecT)]);
+      try {
+        const errRes = await errClient.callTool({
+          name: 'get_listing_details',
+          arguments: {
+            listing_id: 'lenovo-thinkpad-t450s-14-hd-i55200u-12gb-ram-sd-256gb',
+            include_images: true,
+          },
+        });
+        expect(errRes.isError).toBe(true);
+      } finally {
+        await errClient.close().catch(() => undefined);
+        await nonWafServer.close().catch(() => undefined);
+      }
+    } finally {
+      await client.close().catch(() => undefined);
+      await server.close().catch(() => undefined);
+    }
+  });
+
+  it('pre-filters by title and caps candidates before include_details enrichment, handles post-enrichment drops, and skips Phase 2 on Phase 1 partial WAF', async () => {
+    const buildOffer = (
+      id: string,
+      title: string,
+      description: string,
+      pricePln: number | null
+    ): string => {
+      const analyticsJson = JSON.stringify({
+        offerId: id,
+        offer_type: 'buy_now',
+        ...(pricePln !== null ? { prices: { price_cents: Math.round(pricePln * 100) } } : {}),
+      });
+      return `
+        <html>
+          <head><link rel="canonical" href="https://allegrolokalnie.pl/oferta/${id}" /></head>
+          <body>
+            <h1>${title}</h1>
+            <div data-offer-analytics='${analyticsJson}'></div>
+            <span class="ml-offer-price">${pricePln === null ? 'Zamiana' : `${pricePln} zł`}</span>
+            <div class="mlc-offer__description"><p>${description}</p></div>
+          </body>
+        </html>
+      `;
+    };
+
+    const searchQ1 = buildSyntheticSearchHtml({
+      totalCount: 5,
+      hasNextPage: false,
+      items: [
+        { id: 't-skip-title', slug: 't-skip-title', title: 'ThinkPad Uszkodzony', pricePln: 200 },
+        { id: 't-skip-req', slug: 't-skip-req', title: 'Dell Latitude', pricePln: 500 },
+        { id: 't-desc-drop', slug: 't-desc-drop', title: 'ThinkPad T480 Clean Title', pricePln: 600 },
+        { id: 't-null-price', slug: 't-null-price', title: 'ThinkPad T480 Good', pricePln: 650 },
+        { id: 't-keep', slug: 't-keep', title: 'ThinkPad T480 Extra', pricePln: 700 },
+      ],
+    });
+    const searchQ2 = buildSyntheticSearchHtml({
+      totalCount: 1,
+      hasNextPage: false,
+      items: [{ id: 'q2-keep', slug: 'q2-keep', title: 'ThinkPad X280 Mint', pricePln: 750 }],
+    });
+
+    const offerRequests: string[] = [];
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/oferty/q/thinkpad')) {
+        return { statusCode: 200, headers: {}, body: searchQ1 };
+      }
+      if (url.includes('/oferty/q/x280')) {
+        return { statusCode: 200, headers: {}, body: searchQ2 };
+      }
+      if (url.includes('/oferta/')) {
+        const slug = url.split('/oferta/')[1]!;
+        offerRequests.push(slug);
+        if (slug === 't-desc-drop') {
+          return {
+            statusCode: 200,
+            headers: {},
+            body: buildOffer(slug, 'ThinkPad T480 Clean Title', 'Uwaga: sprzęt uszkodzony', 600),
+          };
+        }
+        if (slug === 't-null-price') {
+          return {
+            statusCode: 200,
+            headers: {},
+            body: buildOffer(slug, 'ThinkPad T480 Good', 'Sprawny laptop', null),
+          };
+        }
+        return {
+          statusCode: 200,
+          headers: {},
+          body: buildOffer(slug, 'ThinkPad OK', 'Sprawny laptop w dobrym stanie', 700),
+        };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const server = new McpServer({ name: 'pre-enrich-test', version: '0.1.0' });
+    const adapter = new LokalnieAdapter({ httpClient: createClient(requester) });
+    registerSearchTools(server, adapter, { mode: 'full' });
+    const [cT, sT] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'pre-enrich-client', version: '0.1.0' });
+    await Promise.all([server.connect(sT), client.connect(cT)]);
+
+    try {
+      // 1. Single-query: title filtering drops 2, limit=2 caps to [t-desc-drop, t-null-price],
+      // Phase 2 fetches only those 2 (never t-skip-title, t-skip-req, or t-keep),
+      // post-enrichment drops t-desc-drop (description) and t-null-price (amount===null under min_price).
+      offerRequests.length = 0;
+      const singleRes = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          query: 'thinkpad',
+          include_details: true,
+          require_all_terms: ['thinkpad'],
+          exclude_terms: ['uszkodzony'],
+          min_price: 100,
+          limit: 2,
+        },
+      });
+      expect(singleRes.isError).toBeFalsy();
+      const singleBody = JSON.parse(
+        (singleRes.content as Array<{ text: string }>)[0]!.text
+      ) as NormalizedSearchResult;
+      expect(offerRequests).toEqual(['t-desc-drop', 't-null-price']);
+      expect(singleBody.returnedCount).toBe(0);
+      expect(singleBody.totalCount).toBe(1); // 3 title matches - 2 post-enrichment drops
+      expect(singleBody.totalCountScope).toBe('filtered_window');
+
+      // 2. Multi-query: post-enrichment drop decrements queryBreakdown[].matchedCount and keeps totalCountScope=filtered_window
+      offerRequests.length = 0;
+      const multiRes = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          queries: ['thinkpad', 'x280'],
+          include_details: true,
+          require_all_terms: ['thinkpad'],
+          exclude_terms: ['uszkodzony'],
+          limit: 3,
+        },
+      });
+      expect(multiRes.isError).toBeFalsy();
+      const multiBody = JSON.parse(
+        (multiRes.content as Array<{ text: string }>)[0]!.text
+      ) as NormalizedSearchResult;
+      expect(offerRequests).toEqual(['t-desc-drop', 'q2-keep', 't-null-price']);
+      expect(multiBody.listings.map((l) => l.id)).toEqual(['q2-keep', 't-null-price']);
+      expect(multiBody.returnedCount).toBe(2);
+      expect(multiBody.totalCountScope).toBe('filtered_window');
+      expect(multiBody.queryBreakdown).toEqual([
+        { query: 'thinkpad', status: 'ok', upstreamTotalCount: 5, matchedCount: 2, returnedCount: 1 },
+        { query: 'x280', status: 'ok', upstreamTotalCount: 1, matchedCount: 1, returnedCount: 1 },
+      ]);
+
+      // 3. When Phase 1 returns partial === true (mid-pagination WAF), Phase 2 is skipped completely
+      const page1Items = Array.from({ length: 60 }, (_, idx) => ({
+        id: `pw-${idx + 1}`,
+        slug: `pw-${idx + 1}`,
+        title: `ThinkPad Page1 #${idx + 1}`,
+        pricePln: 500 + idx,
+      }));
+      const page1Html = buildSyntheticSearchHtml({
+        totalCount: 120,
+        hasNextPage: true,
+        page: 1,
+        items: page1Items,
+      });
+      const partialOfferRequests: string[] = [];
+      const partialRequester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+        const url = String(opts.url);
+        if (url.includes('/oferta/')) {
+          partialOfferRequests.push(url);
+          throw new Error('Phase 2 should be skipped when Phase 1 is already partial');
+        }
+        const page = Number((opts.searchParams as Record<string, unknown> | undefined)?.page ?? 1);
+        if (page === 1) {
+          return { statusCode: 200, headers: {}, body: page1Html };
+        }
+        return { statusCode: 429, headers: {}, body: 'allegrocaptcha blocked' };
+      });
+
+      const pServer = new McpServer({ name: 'phase1-partial-test', version: '0.1.0' });
+      const pAdapter = new LokalnieAdapter({ httpClient: createClient(partialRequester) });
+      registerSearchTools(pServer, pAdapter, { mode: 'full' });
+      const [pcT, psT] = InMemoryTransport.createLinkedPair();
+      const pClient = new Client({ name: 'phase1-partial-client', version: '0.1.0' });
+      await Promise.all([pServer.connect(psT), pClient.connect(pcT)]);
+      try {
+        const pRes = await pClient.callTool({
+          name: 'search_listings',
+          arguments: {
+            query: 'thinkpad',
+            title_only: true,
+            include_details: true,
+            exclude_terms: ['uszkodzony'],
+            limit: 40, // with title_only=true, Phase 1 fetches pages 1 and 2
+          },
+        });
+        expect(pRes.isError).toBeFalsy();
+        const pBody = JSON.parse(
+          (pRes.content as Array<{ text: string }>)[0]!.text
+        ) as NormalizedSearchResult;
+        expect(pBody.partial).toBe(true);
+        expect(pBody.wafError).toMatchObject({
+          code: 'LOKALNIE_WAF_BLOCKED',
+          source: 'upstream',
+        });
+        expect(pBody.returnedCount).toBe(40);
+        expect(partialOfferRequests).toHaveLength(0);
+      } finally {
+        await pClient.close().catch(() => undefined);
+        await pServer.close().catch(() => undefined);
+      }
+
+      // 4. Multi-query Phase 1 mid-batch WAF also skips Phase 2 detail enrichment
+      const batchPartialOfferRequests: string[] = [];
+      const batchPartialRequester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+        const url = String(opts.url);
+        if (url.includes('/oferta/')) {
+          batchPartialOfferRequests.push(url);
+          throw new Error('Phase 2 should be skipped when multi-query Phase 1 is partial');
+        }
+        const q = decodeURIComponent(url.split('/oferty/q/')[1] ?? '');
+        if (q === 'x280') {
+          return { statusCode: 200, headers: {}, body: searchQ2 };
+        }
+        return { statusCode: 429, headers: {}, body: 'allegrocaptcha blocked' };
+      });
+      const bpServer = new McpServer({ name: 'batch-phase1-partial-test', version: '0.1.0' });
+      const bpAdapter = new LokalnieAdapter({ httpClient: createClient(batchPartialRequester) });
+      registerSearchTools(bpServer, bpAdapter, { mode: 'full' });
+      const [bpcT, bpsT] = InMemoryTransport.createLinkedPair();
+      const bpClient = new Client({ name: 'batch-phase1-partial-client', version: '0.1.0' });
+      await Promise.all([bpServer.connect(bpsT), bpClient.connect(bpcT)]);
+      try {
+        const bpRes = await bpClient.callTool({
+          name: 'search_listings',
+          arguments: {
+            queries: ['x280', 'blocked_q'],
+            include_details: true,
+            exclude_terms: ['uszkodzony'],
+            limit: 5,
+          },
+        });
+        expect(bpRes.isError).toBeFalsy();
+        const bpBody = JSON.parse(
+          (bpRes.content as Array<{ text: string }>)[0]!.text
+        ) as NormalizedSearchResult;
+        expect(bpBody.partial).toBe(true);
+        expect(bpBody.failedQuery).toBe('blocked_q');
+        expect(bpBody.wafError).toMatchObject({
+          code: 'LOKALNIE_WAF_BLOCKED',
+          source: 'upstream',
+        });
+        expect(bpBody.returnedCount).toBe(1);
+        expect(batchPartialOfferRequests).toHaveLength(0);
+      } finally {
+        await bpClient.close().catch(() => undefined);
+        await bpServer.close().catch(() => undefined);
+      }
+    } finally {
+      await client.close().catch(() => undefined);
+      await server.close().catch(() => undefined);
+    }
+  });
+
+  it('reports filtered_exact when listings.length equals effectiveFetchLimit without hasMoreUpstream and filtered_window when hasMoreUpstream is true', async () => {
+    // 20 items exact: limit=10 -> fetchLimit=20 -> listings.length === effectiveFetchLimit (20)
+    const twentyItems = Array.from({ length: 20 }, (_, idx) => ({
+      id: `ex-${idx + 1}`,
+      title: idx < 12 ? `ThinkPad Exact ${idx + 1}` : `ThinkPad Uszkodzony ${idx + 1}`,
+      pricePln: 500 + idx,
+    }));
+
+    let hasNext = false;
+    const requester = vi.fn<HttpRequester>().mockImplementation(async () => ({
+      statusCode: 200,
+      headers: {},
+      body: buildSyntheticSearchHtml({
+        totalCount: hasNext ? 40 : 20,
+        hasNextPage: hasNext,
+        items: twentyItems,
+      }),
+    }));
+
+    const server = new McpServer({ name: 'exact-boundary-test', version: '0.1.0' });
+    const adapter = new LokalnieAdapter({ httpClient: createClient(requester) });
+    registerSearchTools(server, adapter, { mode: 'full' });
+    const [cT, sT] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'exact-boundary-client', version: '0.1.0' });
+    await Promise.all([server.connect(sT), client.connect(cT)]);
+
+    try {
+      hasNext = false;
+      const exactRes = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          query: 'thinkpad',
+          exclude_terms: ['uszkodzony'],
+          limit: 10,
+        },
+      });
+      const exactBody = JSON.parse(
+        (exactRes.content as Array<{ text: string }>)[0]!.text
+      ) as NormalizedSearchResult;
+      expect(exactBody.totalCount).toBe(12);
+      expect(exactBody.returnedCount).toBe(10);
+      expect(exactBody.totalCountScope).toBe('filtered_exact');
+
+      hasNext = true;
+      const windowRes = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          query: 'thinkpad',
+          exclude_terms: ['uszkodzony'],
+          limit: 10,
+        },
+      });
+      const windowBody = JSON.parse(
+        (windowRes.content as Array<{ text: string }>)[0]!.text
+      ) as NormalizedSearchResult;
+      expect(windowBody.totalCountScope).toBe('filtered_window');
+    } finally {
+      await client.close().catch(() => undefined);
+      await server.close().catch(() => undefined);
+    }
+  });
+
+  it('fetches images only for surviving enriched candidates when include_details, exclude_terms, and include_images are combined and degrades cleanly on image WAF', async () => {
+    const buildOffer = (id: string, title: string, description: string, photoUrl: string) => {
+      const analyticsJson = JSON.stringify({
+        offerId: id,
+        offer_type: 'buy_now',
+        prices: { price_cents: 50_000 },
+      });
+      const carouselJson = JSON.stringify({
+        offerTitle: title,
+        items: [{ original: photoUrl }],
+      });
+      return `
+        <html>
+          <head><link rel="canonical" href="https://allegrolokalnie.pl/oferta/${id}" /></head>
+          <body>
+            <h1>${title}</h1>
+            <div data-offer-analytics='${analyticsJson}'></div>
+            <div data-photo-carousel='${carouselJson}'></div>
+            <span class="ml-offer-price">500 zł</span>
+            <div class="mlc-offer__description"><p>${description}</p></div>
+          </body>
+        </html>
+      `;
+    };
+
+    const searchHtml = buildSyntheticSearchHtml({
+      totalCount: 3,
+      hasNextPage: false,
+      items: [
+        { id: 'drop-title', slug: 'drop-title', title: 'ThinkPad Uszkodzony', pricePln: 200 },
+        { id: 'drop-desc', slug: 'drop-desc', title: 'ThinkPad Clean Title', pricePln: 500 },
+        { id: 'survive-1', slug: 'survive-1', title: 'ThinkPad Sprawny', pricePln: 600 },
+      ],
+    });
+
+    const offerRequests: string[] = [];
+    const imageRequests: string[] = [];
+    let imageWaf = false;
+
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/oferty/q/thinkpad')) {
+        return { statusCode: 200, headers: {}, body: searchHtml };
+      }
+      if (url.includes('/oferta/')) {
+        const slug = url.split('/oferta/')[1]!;
+        offerRequests.push(slug);
+        if (slug === 'drop-desc') {
+          return {
+            statusCode: 200,
+            headers: {},
+            body: buildOffer(
+              slug,
+              'ThinkPad Clean Title',
+              'Sprzęt uszkodzony po zalaniu',
+              'https://a.allegroimg.com/original/drop-desc.jpg'
+            ),
+          };
+        }
+        return {
+          statusCode: 200,
+          headers: {},
+          body: buildOffer(
+            slug,
+            'ThinkPad Sprawny',
+            'W pełni sprawny laptop',
+            'https://a.allegroimg.com/original/survive-1.jpg'
+          ),
+        };
+      }
+      if (url.includes('a.allegroimg.com')) {
+        imageRequests.push(url);
+        if (imageWaf) {
+          throw new LokalnieWafError(url, 429, 'CDN WAF', 30_000);
+        }
+        return {
+          statusCode: 200,
+          headers: { 'content-type': 'image/jpeg' },
+          body: '',
+          rawBody: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+        };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const server = new McpServer({ name: 'combined-enrich-img-test', version: '0.1.0' });
+    const adapter = new LokalnieAdapter({ httpClient: createClient(requester) });
+    registerSearchTools(server, adapter, { mode: 'full' });
+    const [cT, sT] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'combined-enrich-img-client', version: '0.1.0' });
+    await Promise.all([server.connect(sT), client.connect(cT)]);
+
+    try {
+      imageWaf = false;
+      const okRes = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          query: 'thinkpad',
+          include_details: true,
+          include_images: true,
+          exclude_terms: ['uszkodzony'],
+          limit: 5,
+        },
+      });
+      expect(okRes.isError).toBeFalsy();
+      const okContent = okRes.content as Array<{ type: string; text?: string }>;
+      const okBody = JSON.parse(okContent[0]!.text!) as NormalizedSearchResult;
+      expect(okBody.listings.map((l) => l.id)).toEqual(['survive-1']);
+      expect(offerRequests).toEqual(['drop-desc', 'survive-1']);
+      expect(imageRequests).toEqual(['https://a.allegroimg.com/original/survive-1.jpg']);
+      expect(okContent.filter((c) => c.type === 'image')).toHaveLength(1);
+
+      imageRequests.length = 0;
+      offerRequests.length = 0;
+      imageWaf = true;
+      const wafRes = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          query: 'thinkpad',
+          include_details: true,
+          include_images: true,
+          exclude_terms: ['uszkodzony'],
+          limit: 5,
+        },
+      });
+      expect(wafRes.isError).toBeFalsy();
+      const wafContent = wafRes.content as Array<{ type: string; text?: string }>;
+      const wafBody = JSON.parse(wafContent[0]!.text!) as NormalizedSearchResult;
+      expect(wafBody.listings.map((l) => l.id)).toEqual(['survive-1']);
+      expect(wafBody.partial).toBe(true);
+      expect(wafBody.wafError).toMatchObject({ code: 'LOKALNIE_WAF_BLOCKED' });
+      expect(imageRequests).toEqual(['https://a.allegroimg.com/original/survive-1.jpg']);
+      expect(wafContent.filter((c) => c.type === 'image')).toHaveLength(0);
+    } finally {
+      await client.close().catch(() => undefined);
+      await server.close().catch(() => undefined);
+    }
+  });
+
+  it('handles cross-query duplicate IDs with per_query_limit, interleaving, sorting, slicing, and queryBreakdown[].returnedCount when offset > 0', async () => {
+    const htmlByQuery: Record<string, string> = {
+      alpha: buildSyntheticSearchHtml({
+        totalCount: 6,
+        hasNextPage: false,
+        items: [
+          { id: 'shared-1', slug: 'shared-1', title: 'Shared 100', pricePln: 100 },
+          { id: 'a-1', slug: 'a-1', title: 'Alpha 200', pricePln: 200 },
+          { id: 'a-2', slug: 'a-2', title: 'Alpha 300', pricePln: 300 },
+          { id: 'a-3', slug: 'a-3', title: 'Alpha 400', pricePln: 400 },
+        ],
+      }),
+      beta: buildSyntheticSearchHtml({
+        totalCount: 5,
+        hasNextPage: false,
+        items: [
+          { id: 'shared-1', slug: 'shared-1', title: 'Shared 100', pricePln: 100 },
+          { id: 'b-1', slug: 'b-1', title: 'Beta 150', pricePln: 150 },
+          { id: 'b-2', slug: 'b-2', title: 'Beta 250', pricePln: 250 },
+          { id: 'b-3', slug: 'b-3', title: 'Beta 350', pricePln: 350 },
+        ],
+      }),
+    };
+
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const q = decodeURIComponent(String(opts.url).split('/oferty/q/')[1] ?? '');
+      return { statusCode: 200, headers: {}, body: htmlByQuery[q]! };
+    });
+
+    const server = new McpServer({ name: 'overlap-offset-test', version: '0.1.0' });
+    const adapter = new LokalnieAdapter({ httpClient: createClient(requester) });
+    registerSearchTools(server, adapter, { mode: 'full' });
+    const [cT, sT] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'overlap-offset-client', version: '0.1.0' });
+    await Promise.all([server.connect(sT), client.connect(cT)]);
+
+    try {
+      // Capped per query to 3: alpha -> [shared-1, a-1, a-2], beta -> [shared-1, b-1, b-2]
+      // Dedupe keeps shared-1 attributed to alpha; price_asc sort -> [shared-1(100), b-1(150), a-1(200), b-2(250), a-2(300)]
+      // Slice(offset=2, limit=2) -> [a-1, b-2]
+      const res = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          queries: ['alpha', 'beta'],
+          per_query_limit: 3,
+          sort_by: 'price_asc',
+          offset: 2,
+          limit: 2,
+        },
+      });
+      expect(res.isError).toBeFalsy();
+      const body = JSON.parse(
+        (res.content as Array<{ text: string }>)[0]!.text
+      ) as NormalizedSearchResult;
+      expect(body.listings.map((l) => l.id)).toEqual(['a-1', 'b-2']);
+      expect(body.returnedCount).toBe(2);
+      expect(body.queryBreakdown).toEqual([
+        { query: 'alpha', status: 'ok', upstreamTotalCount: 6, matchedCount: 4, returnedCount: 1 },
+        { query: 'beta', status: 'ok', upstreamTotalCount: 5, matchedCount: 4, returnedCount: 1 },
+      ]);
+
+      // Also verify round-robin interleaving + dedupe + offset slicing under sort_by='relevance'
+      const relRes = await client.callTool({
+        name: 'search_listings',
+        arguments: {
+          queries: ['alpha', 'beta'],
+          per_query_limit: 3,
+          sort_by: 'relevance',
+          offset: 1,
+          limit: 3,
+        },
+      });
+      expect(relRes.isError).toBeFalsy();
+      const relBody = JSON.parse(
+        (relRes.content as Array<{ text: string }>)[0]!.text
+      ) as NormalizedSearchResult;
+      // Interleaved & deduped: [shared-1(alpha), a-1(alpha), b-1(beta), a-2(alpha), b-2(beta)]
+      // Slice(offset=1, limit=3) -> [a-1, b-1, a-2]
+      expect(relBody.listings.map((l) => l.id)).toEqual(['a-1', 'b-1', 'a-2']);
+      expect(relBody.returnedCount).toBe(3);
+      expect(relBody.queryBreakdown).toEqual([
+        { query: 'alpha', status: 'ok', upstreamTotalCount: 6, matchedCount: 4, returnedCount: 2 },
+        { query: 'beta', status: 'ok', upstreamTotalCount: 5, matchedCount: 4, returnedCount: 1 },
+      ]);
+    } finally {
+      await client.close().catch(() => undefined);
+      await server.close().catch(() => undefined);
+    }
+  });
+
+  it('degrades cleanly without calling /mobile_api when getSellerListings includeCompanyInfo encounters an allegro.pl offer card or redirect', async () => {
+    const allegroPlSellerHtml = `
+      <html><body>
+        <article class="mlc-itembox__container">
+          <a class="mlc-card" href="https://allegro.pl/oferta/commercial-offer-123" data-card-analytics-click="comm-123">
+            <h3 class="mlc-itembox__title">Commercial Allegro Offer</h3>
+            <div class="mlc-itembox__price"><span class="ml-offer-price">300 zł</span></div>
+          </a>
+        </article>
+      </body></html>
+    `;
+
+    const mobileApiCalls: string[] = [];
+    const requester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/uzytkownik/')) {
+        return { statusCode: 200, headers: {}, body: allegroPlSellerHtml };
+      }
+      if (url.endsWith('/mobile_api')) {
+        mobileApiCalls.push(url);
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const adapter = new LokalnieAdapter({ httpClient: createClient(requester) });
+    const res = await adapter.getSellerListings({
+      userId: 'polo08',
+      includeCompanyInfo: true,
+    });
+
+    expect(res.listings).toHaveLength(1);
+    expect(res.listings[0]?.url).toBe('https://allegro.pl/oferta/commercial-offer-123');
+    expect(res.sellerCompanyInfo).toBeUndefined();
+    expect(mobileApiCalls).toHaveLength(0);
   });
 });
