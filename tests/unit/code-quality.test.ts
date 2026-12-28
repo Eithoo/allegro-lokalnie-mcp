@@ -13,6 +13,7 @@ import { toToolError } from '../../src/tools/response.js';
 import { stripHtml } from '../../src/utils/formatters.js';
 import { logger } from '../../src/utils/logger.js';
 import { LruCache } from '../../src/utils/lru-cache.js';
+import { modernizeBundledEsmOutput } from '../../tsup.config.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -390,6 +391,178 @@ describe('Code Quality, LruCache & Edge-Case Guards', () => {
       };
       visit(redactAst);
       expect(importSpecifiers.filter((spec) => spec.startsWith('.'))).toEqual([]);
+    });
+  });
+
+  describe('modernizeBundledEsmOutput', () => {
+    it('restores class, class extends, and export class declarations while keeping reassigned classes as let', () => {
+      const input = [
+        'var Foo = class {',
+        '  greet() { return "hi"; }',
+        '};',
+        'var Bar = class extends Foo {',
+        '  greet() { return super.greet(); }',
+        '};',
+        'export var Baz = class {};',
+        'var ReassignedClass = class {};',
+        'ReassignedClass = class {};',
+      ].join('\n');
+
+      const output = modernizeBundledEsmOutput(input);
+      expect(output).toBe(
+        [
+          'class Foo {',
+          '  greet() { return "hi"; }',
+          '}',
+          'class Bar extends Foo {',
+          '  greet() { return super.greet(); }',
+          '}',
+          'export class Baz {}',
+          'let ReassignedClass = class {};',
+          'ReassignedClass = class {};',
+        ].join('\n')
+      );
+    });
+
+    it('distinguishes reassigned let (=, +=, ++, destructuring, for-of), uninitialized let, and immutable const', () => {
+      const input = [
+        'var immutable = 42;',
+        'var uninitialized;',
+        'var assigned = 1;',
+        'assigned = 2;',
+        'var compound = 10;',
+        'compound += 5;',
+        'var incremented = 0;',
+        'incremented++;',
+        'var destructured = 0;',
+        '[destructured] = [7];',
+        'var loopItem;',
+        'for (loopItem of [1, 2]) {}',
+      ].join('\n');
+
+      const output = modernizeBundledEsmOutput(input);
+      expect(output).toBe(
+        [
+          'const immutable = 42;',
+          'let uninitialized;',
+          'let assigned = 1;',
+          'assigned = 2;',
+          'let compound = 10;',
+          'compound += 5;',
+          'let incremented = 0;',
+          'incremented++;',
+          'let destructured = 0;',
+          '[destructured] = [7];',
+          'let loopItem;',
+          'for (loopItem of [1, 2]) {}',
+        ].join('\n')
+      );
+    });
+
+    it('lowers or removes supported duplicate top-level var declarations and throws on unsupported mixed forms', () => {
+      const input = [
+        'var x = 1;',
+        'var x = 2;',
+        'var y = 10;',
+        'var y;',
+      ].join('\n');
+
+      expect(modernizeBundledEsmOutput(input)).toBe(
+        [
+          'let x = 1;',
+          'x = 2;',
+          'let y = 10;',
+          '',
+        ].join('\n')
+      );
+
+      expect(() => modernizeBundledEsmOutput('var a = 1, b = 2;\nvar a = 3, c = 4;')).toThrow(
+        /mixed top-level var redeclaration/i
+      );
+      expect(() => modernizeBundledEsmOutput('var a = 1, b = 2;\nvar a = 3, b = 4;')).toThrow(
+        /unsupported top-level var redeclaration/i
+      );
+      expect(() => modernizeBundledEsmOutput('var a = 1;\nexport var a = 2;')).toThrow(
+        /unsupported top-level var redeclaration/i
+      );
+    });
+
+    it('preserves template literals, strings, comments, and shebang containing var untouched', () => {
+      const input = [
+        '#!/usr/bin/env node',
+        '// var x = 1; in line comment',
+        '/* var x = 1; in block comment */',
+        'var str = "var x = 1;";',
+        'var tpl = `prefix ${"ok"} var x = 1;`;',
+      ].join('\n');
+
+      const output = modernizeBundledEsmOutput(input);
+      expect(output).toBe(
+        [
+          '#!/usr/bin/env node',
+          '// var x = 1; in line comment',
+          '/* var x = 1; in block comment */',
+          'const str = "var x = 1;";',
+          'const tpl = `prefix ${"ok"} var x = 1;`;',
+        ].join('\n')
+      );
+    });
+
+    it('handles object destructuring assignments, ObjectBindingPattern aliases/defaults, nested function vars, class semicolons, and exports with var redeclarations', () => {
+      const input = [
+        'var a = 1;',
+        '({ a } = { a: 2 });',
+        'var propKey = 0;',
+        'var { propKey: alias = 1 } = src;',
+        'alias = 2;',
+        'var { otherKey: constAlias = 1 } = src;',
+        'function nestedScope() {',
+        '  var localVar = 1;',
+        '  for (var i = 0; i < 1; i++) {}',
+        '  return localVar;',
+        '}',
+        'var SameLineClass = class {};var afterClass = 1;',
+        'var NextLineArrayClass = class {};',
+        '[1, 2].map((n) => n);',
+        'var dup = 1;',
+        'var dup = 2;',
+        'export { dup };',
+        'export default dup;',
+        'export var expDup = 10;',
+        'var expDup = 20;',
+        'var nul = null; nul ??= 1;',
+      ].join('\n');
+
+      const output = modernizeBundledEsmOutput(input);
+      expect(output).toBe(
+        [
+          'let a = 1;',
+          '({ a } = { a: 2 });',
+          'const propKey = 0;',
+          'let { propKey: alias = 1 } = src;',
+          'alias = 2;',
+          'const { otherKey: constAlias = 1 } = src;',
+          'function nestedScope() {',
+          '  var localVar = 1;',
+          '  for (var i = 0; i < 1; i++) {}',
+          '  return localVar;',
+          '}',
+          'class SameLineClass {}const afterClass = 1;',
+          'class NextLineArrayClass {}',
+          '[1, 2].map((n) => n);',
+          'let dup = 1;',
+          'dup = 2;',
+          'export { dup };',
+          'export default dup;',
+          'export let expDup = 10;',
+          'expDup = 20;',
+          'let nul = null; nul ??= 1;',
+        ].join('\n')
+      );
+
+      // Output must parse cleanly as ES2022 module with zero syntax diagnostics
+      const sf = ts.createSourceFile('bundle.mjs', output, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
+      expect((sf as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics ?? []).toEqual([]);
     });
   });
 });

@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   DEFAULT_DOMAIN,
-  isSupportedDomain,
+  resolveSingleDomain,
   SUPPORTED_DOMAINS,
   type LokalnieDomain,
 } from './config/domains.js';
@@ -86,11 +86,14 @@ function parseStrictToolMode(rawValue: string): LokalnieToolMode | null {
 }
 
 function parseStrictDomain(rawValue: string): LokalnieDomain | null {
-  const normalized = rawValue.trim().toLowerCase();
-  if (isSupportedDomain(normalized)) {
-    return normalized;
+  if (rawValue.trim() === '') {
+    return null;
   }
-  return null;
+  try {
+    return resolveSingleDomain(rawValue);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -283,7 +286,7 @@ export async function startServer(args: CliArgs = parseCliArgs([])): Promise<voi
 
   const { server, toolMode, authManager, destroy } = createLokalnieMcpServer({
     toolMode: args.toolMode,
-    defaultDomain: parseStrictDomain(args.domain ?? '') ?? DEFAULT_DOMAIN,
+    defaultDomain: args.domain ? resolveSingleDomain(args.domain) : DEFAULT_DOMAIN,
   });
   const transport = new StdioServerTransport();
 
