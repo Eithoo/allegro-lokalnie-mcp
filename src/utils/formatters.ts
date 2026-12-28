@@ -213,63 +213,7 @@ export function extractDomainFromUrl(input: string): LokalnieDomain | undefined 
   return undefined;
 }
 
-/**
- * Masks any embedded password in a proxy URL (`http://user:***@host:port/`).
- */
-export function maskProxyUrl(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.password) {
-      parsed.password = '***';
-    }
-    return parsed.toString();
-  } catch {
-    return rawUrl.replace(/(:\/\/[^:]+):([^@]+)@/, '$1:***@');
-  }
-}
-
-/**
- * Redacts proxy passwords, session cookies (`_ui_key`, `wdctx`, `_cmuid`),
- * `Cookie`/`Set-Cookie` headers, `SFMyNTY` tokens, and CSRF tokens.
- */
-export function redactSensitiveText(text: string, proxyUrl?: string): string {
-  let sanitized = text;
-
-  if (proxyUrl && proxyUrl.trim().length > 0) {
-    const trimmedProxy = proxyUrl.trim();
-    const masked = maskProxyUrl(trimmedProxy);
-    if (sanitized.includes(trimmedProxy)) {
-      sanitized = sanitized.split(trimmedProxy).join(masked);
-    }
-
-    try {
-      const parsedProxy = new URL(trimmedProxy);
-      if (parsedProxy.password) {
-        const candidates = new Set<string>([parsedProxy.password]);
-        try {
-          candidates.add(decodeURIComponent(parsedProxy.password));
-        } catch {
-          // Ignore malformed percent-encoding
-        }
-        for (const secret of candidates) {
-          if (secret.length >= 3 && sanitized.includes(secret)) {
-            sanitized = sanitized.split(secret).join('***');
-          }
-        }
-      }
-    } catch {
-      // Fallback generic redaction below
-    }
-  }
-
-  return sanitized
-    .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^/\s@]+)@/gi, '$1:***@')
-    .replace(/\b(set-cookie|cookie)\s*:\s*[^\r\n]+/gi, '$1: ***')
-    .replace(/(_ui_key=|wdctx=|_cmuid=)[^;\s"']+/gi, '$1***')
-    .replace(/"(_ui_key|wdctx|_cmuid)"\s*:\s*"[^"]*"/gi, '"$1":"***"')
-    .replace(/(x-csrf-token|csrf-token|_csrf_token)(["']?\s*[:=]\s*["']?)([^;\s"',}]+)/gi, '$1$2***')
-    .replace(/SFMyNTY\.[A-Za-z0-9_+=/.-]+/g, 'SFMyNTY.***');
-}
+export { maskProxyUrl, redactSensitiveText } from './redact.js';
 
 /**
  * Validates that a listing or account URL uses HTTPS without embedded credentials or custom ports

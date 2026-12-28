@@ -317,11 +317,27 @@ export class AuctionsService {
       try {
         // Hydrate CookieJar & verified userId cleanly on cold start (env or stored session)
         const runAuthedFetch = async (authState: { userId?: string; csrfToken?: string }) => {
-          const apiRes = await this.httpClient.requestJson<RawBiddingApiResponse>({
-            url: `https://${effectiveDomain}/api/offers/biddings/${details.id}`,
-            domain: effectiveDomain,
-          });
-          return { authState, apiRes };
+          try {
+            const apiRes = await this.httpClient.requestJson<RawBiddingApiResponse>({
+              url: `https://${effectiveDomain}/api/offers/biddings/${details.id}`,
+              domain: effectiveDomain,
+              followRedirect: false,
+              manualRedirects: false,
+            });
+            return { authState, apiRes };
+          } catch (error) {
+            if (
+              error instanceof LokalnieApiError &&
+              error.statusCode >= 300 &&
+              error.statusCode < 400
+            ) {
+              throw new LokalnieAuthError(
+                `Authentication required for bidding status on ${effectiveDomain} (HTTP ${error.statusCode} redirect).`,
+                { cause: error }
+              );
+            }
+            throw error;
+          }
         };
 
         const { authState, apiRes } = allowSsrFallbackOnAuthFailure
@@ -591,6 +607,7 @@ export class AuctionsService {
       json: { price_cents: bidAmountCents },
       maxRetries: 0,
       followRedirect: false,
+      manualRedirects: false,
       headers: {
         'X-CSRF-Token': csrfToken,
         Accept: 'application/json',

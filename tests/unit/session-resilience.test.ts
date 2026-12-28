@@ -1,10 +1,14 @@
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LokalnieAdapter } from '../../src/adapters/lokalnie.js';
 import {
+  createAlertSafeDnsLookup,
+  DEFAULT_ALERT_TIMEOUT_MS,
+  MAX_ALERT_TIMEOUT_MS,
   SessionAlertNotifier,
   validateAlertWebhookUrl,
 } from '../../src/auth/alerts.js';
@@ -811,6 +815,7 @@ describe('Session Resilience — Passive Write-Back, mtime Reload, Single-Flight
         webhookUrl: 'https://hooks.example.com/alerts?token=secret_query',
         minIntervalMs: 0,
         fetcher: webhookFetcher,
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
       });
 
       const refreshProvider: SessionRefreshProvider = {
@@ -905,7 +910,13 @@ describe('Session Resilience — Passive Write-Back, mtime Reload, Single-Flight
         webhookUrl: 'https://hooks.example.com/alerts/team?secret=xyz#hash',
       });
       expect(notifier.isEnabled()).toBe(true);
-      expect(notifier.getMaskedWebhookUrl()).toBe('https://hooks.example.com/alerts/team');
+      expect(notifier.getMaskedWebhookUrl()).toBe('https://hooks.example.com/***');
+      expect(notifier.getMaskedWebhookUrl()).not.toContain('/alerts/team');
+
+      const rootNotifier = new SessionAlertNotifier({
+        webhookUrl: 'https://hooks.example.com/?secret=xyz',
+      });
+      expect(rootNotifier.getMaskedWebhookUrl()).toBe('https://hooks.example.com');
     });
 
     it('rejects public/LAN http://, file://, embedded credentials, and cloud metadata endpoints', async () => {
@@ -922,6 +933,12 @@ describe('Session Resilience — Passive Write-Back, mtime Reload, Single-Flight
         'https://[fd00:ec2::254]/hook',
         'https://[fe80::1]/hook',
         'http://[::ffff:169.254.169.254]/hook',
+        'https://[::ffff:0.0.0.1]/hook',
+        'https://[::169.254.169.254]/hook',
+        'https://[::0.1.2.3]/hook',
+        'https://[64:ff9b::169.254.169.254]/hook',
+        'https://[64:ff9b::0.0.0.1]/hook',
+        'https://[64:ff9b::93.184.216.34]/hook',
         'https://0.0.0.0/hook',
       ];
 
@@ -950,6 +967,7 @@ describe('Session Resilience — Passive Write-Back, mtime Reload, Single-Flight
         webhookUrl: 'https://hooks.example.com/hook',
         minIntervalMs: 60_000,
         fetcher,
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
       });
 
       expect(
@@ -1104,10 +1122,251 @@ describe('Session Resilience — Passive Write-Back, mtime Reload, Single-Flight
       });
       expect(result).toBe(false);
 
+      const badNotifier = new SessionAlertNotifier({
+        webhookUrl: 'http://discord.com/api/webhooks/123456/SECRET_DISCORD_TOKEN?wait=true',
+      });
+      expect(badNotifier.isEnabled()).toBe(false);
+
       const stderrOutput = stderrChunks.join('');
       expect(stderrOutput).toContain('Failed to deliver session alert webhook');
-      expect(stderrOutput).toContain('https://hooks.example.com/alert');
+      expect(stderrOutput).toContain('https://hooks.example.com/***');
+      expect(stderrOutput).not.toContain('/alert');
       expect(stderrOutput).not.toContain('secret-webhook-key');
+      expect(stderrOutput).not.toContain('SECRET_DISCORD_TOKEN');
+    });
+
+    it('validates resolved IPs at socket lookup time via createAlertSafeDnsLookup (including IPv4-compat, NAT64 & timeout)', async () => {
+      const safeLookup = createAlertSafeDnsLookup(async (host) => {
+        if (host === 'rebind-meta.example') {
+          return [
+            { address: '93.184.216.34', family: 4 },
+            { address: '169.254.169.254', family: 4 },
+          ];
+        }
+        if (host === 'unspec.example') {
+          return [{ address: '0.0.0.0', family: 4 }];
+        }
+        if (host === 'v6-linklocal.example') {
+          return [{ address: 'fe80::1', family: 6 }];
+        }
+        if (host === 'v6-compat.example') {
+          return [{ address: '::169.254.169.254', family: 6 }];
+        }
+        if (host === 'nat64.example') {
+          return [{ address: '64:ff9b::169.254.169.254', family: 6 }];
+        }
+        if (host === 'empty.example') {
+          return [];
+        }
+        return [{ address: '192.168.1.20', family: 4 }];
+      });
+
+      await expect(
+        new Promise((resolve, reject) => {
+          safeLookup('rebind-meta.example', { all: false }, (err, addr) =>
+            err ? reject(err) : resolve(addr)
+          );
+        })
+      ).rejects.toThrow(/Disallowed resolved IPv4/);
+
+      await expect(
+        new Promise((resolve, reject) => {
+          safeLookup('unspec.example', {}, (err, addr) => (err ? reject(err) : resolve(addr)));
+        })
+      ).rejects.toThrow(/Disallowed resolved IPv4/);
+
+      await expect(
+        new Promise((resolve, reject) => {
+          safeLookup('v6-linklocal.example', { all: true }, (err, addrs) =>
+            err ? reject(err) : resolve(addrs)
+          );
+        })
+      ).rejects.toThrow(/Disallowed resolved IPv6/);
+
+      await expect(
+        new Promise((resolve, reject) => {
+          safeLookup('v6-compat.example', {}, (err, addr) => (err ? reject(err) : resolve(addr)));
+        })
+      ).rejects.toThrow(/Disallowed resolved IPv6/);
+
+      await expect(
+        new Promise((resolve, reject) => {
+          safeLookup('nat64.example', { all: false }, (err, addr) =>
+            err ? reject(err) : resolve(addr)
+          );
+        })
+      ).rejects.toThrow(/Disallowed resolved IPv6/);
+
+      await expect(
+        new Promise((resolve, reject) => {
+          safeLookup('empty.example', {}, (err, addr) => (err ? reject(err) : resolve(addr)));
+        })
+      ).rejects.toThrow(/did not resolve/);
+
+      await expect(
+        new Promise((resolve, reject) => {
+          safeLookup('homelab.local', {}, (err, addr, family) =>
+            err ? reject(err) : resolve({ addr, family })
+          );
+        })
+      ).resolves.toEqual({ addr: '192.168.1.20', family: 4 });
+
+      await expect(
+        new Promise((resolve, reject) => {
+          safeLookup('homelab.local', { all: true }, (err, addrs) =>
+            err ? reject(err) : resolve(addrs)
+          );
+        })
+      ).resolves.toEqual([{ address: '192.168.1.20', family: 4 }]);
+
+      const slowLookup = createAlertSafeDnsLookup(
+        () => new Promise(() => undefined),
+        10
+      );
+      await expect(
+        new Promise((resolve, reject) => {
+          slowLookup('slow.example', {}, (err, addr) => (err ? reject(err) : resolve(addr)));
+        })
+      ).rejects.toMatchObject({ code: 'ETIMEDOUT', name: 'TimeoutError' });
+
+      const syncThrowingLookup = createAlertSafeDnsLookup(() => {
+        throw new Error('sync lookup failure');
+      }, 0);
+      await expect(
+        new Promise((resolve, reject) => {
+          expect(() =>
+            syncThrowingLookup('sync-throw.example', {}, (err, addr) =>
+              err ? reject(err) : resolve(addr)
+            )
+          ).not.toThrow();
+        })
+      ).rejects.toThrow('sync lookup failure');
+    });
+
+    it('rejects uppercase/compressed NAT64 and ::/96 IPv4-compatible addresses in lookup and clamps NaN/Infinity/0.2/1e12 timeoutMs', async () => {
+      const lookup = createAlertSafeDnsLookup(async (host) => {
+        if (host === 'nat64-upper.example') {
+          return [{ address: '64:FF9B:0:0::10.0.0.1', family: 6 }];
+        }
+        if (host === 'nat64-comp.example') {
+          return [{ address: '64:ff9b::a9fe:a9fe', family: 6 }];
+        }
+        if (host === 'compat-zero.example') {
+          return [{ address: '::0.0.0.2', family: 6 }];
+        }
+        throw Object.assign(new Error('DNS lookup failed'), { code: 'ENOTFOUND' });
+      });
+
+      for (const host of ['nat64-upper.example', 'nat64-comp.example', 'compat-zero.example', 'fail.example']) {
+        await expect(
+          new Promise((resolve, reject) => {
+            lookup(host, { all: false }, (err, addr) => (err ? reject(err) : resolve(addr)));
+          })
+        ).rejects.toThrow();
+
+        await expect(
+          new Promise((resolve, reject) => {
+            lookup(host, { all: true }, (err, addrs) => (err ? reject(err) : resolve(addrs)));
+          })
+        ).rejects.toThrow();
+      }
+
+      for (const badUrl of [
+        'https://[64:FF9B:0:0::10.0.0.1]/hook',
+        'https://[64:ff9b::a9fe:a9fe]/hook',
+        'https://[::0.0.0.2]/hook',
+      ]) {
+        expect(() => validateAlertWebhookUrl(badUrl)).toThrow(LokalnieError);
+      }
+
+      for (const [input, expected] of [
+        [Number.NaN, DEFAULT_ALERT_TIMEOUT_MS],
+        [Number.POSITIVE_INFINITY, DEFAULT_ALERT_TIMEOUT_MS],
+        [0.2, 1],
+        [1e12, MAX_ALERT_TIMEOUT_MS],
+      ] as const) {
+        const n = new SessionAlertNotifier({
+          webhookUrl: 'https://hooks.example.com/hook',
+          timeoutMs: input,
+        });
+        expect((n as unknown as { timeoutMs: number }).timeoutMs).toBe(expected);
+      }
+    });
+
+    it('delivers pinned alerts over node:http without custom fetcher, blocks 302 redirects, and clamps timeoutMs', async () => {
+      const receivedRequests: Array<{
+        method?: string;
+        userAgent?: string | string[];
+        body: string;
+      }> = [];
+      let nextStatus = 204;
+      const server = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk: Buffer) => chunks.push(chunk));
+        req.on('end', () => {
+          receivedRequests.push({
+            method: req.method,
+            userAgent: req.headers['user-agent'],
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+          res.statusCode = nextStatus;
+          if (nextStatus === 302) {
+            res.setHeader('Location', 'http://169.254.169.254/latest/meta-data');
+          }
+          res.end();
+        });
+      });
+
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+      try {
+        const address = server.address();
+        const port = typeof address === 'object' && address ? address.port : 0;
+
+        const overflowNotifier = new SessionAlertNotifier({
+          webhookUrl: `http://127.0.0.1:${port}/api/webhook/super-secret-hook-id`,
+          timeoutMs: 999_999_999_999,
+          minIntervalMs: 0,
+        });
+        expect((overflowNotifier as unknown as { timeoutMs: number }).timeoutMs).toBe(
+          MAX_ALERT_TIMEOUT_MS
+        );
+        expect(overflowNotifier.getMaskedWebhookUrl()).toBe(`http://127.0.0.1:${port}/***`);
+
+        const fractionalNotifier = new SessionAlertNotifier({
+          webhookUrl: 'https://hooks.example.com/hook',
+          timeoutMs: 0.5,
+        });
+        expect((fractionalNotifier as unknown as { timeoutMs: number }).timeoutMs).toBe(1);
+
+        const invalidTimeoutNotifier = new SessionAlertNotifier({
+          webhookUrl: 'https://hooks.example.com/hook',
+          timeoutMs: 0,
+        });
+        expect((invalidTimeoutNotifier as unknown as { timeoutMs: number }).timeoutMs).toBe(
+          DEFAULT_ALERT_TIMEOUT_MS
+        );
+
+        const sent = await overflowNotifier.notify('refresh_failed', 'allegrolokalnie.pl', {
+          message: `Webhook failed for http://127.0.0.1:${port}/api/webhook/super-secret-hook-id`,
+        });
+        expect(sent).toBe(true);
+        expect(receivedRequests).toHaveLength(1);
+        expect(receivedRequests[0]?.method).toBe('POST');
+        expect(receivedRequests[0]?.userAgent).toBe('allegro-lokalnie-mcp');
+        const parsed = JSON.parse(receivedRequests[0]!.body) as { message: string };
+        expect(parsed.message).not.toContain('super-secret-hook-id');
+        expect(parsed.message).toContain(`http://127.0.0.1:${port}/***`);
+
+        nextStatus = 302;
+        expect(
+          await overflowNotifier.notify('session_revoked', 'allegrolokalnie.pl', {
+            message: 'redirect check',
+          })
+        ).toBe(false);
+        expect(receivedRequests).toHaveLength(2);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
     });
   });
 

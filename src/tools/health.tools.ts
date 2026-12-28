@@ -18,7 +18,7 @@ import { resolveToolMode, type LokalnieToolMode } from '../config/tool-mode.js';
 import { LokalnieHttpClient, type RateLimitStatus, type WafStatus } from '../http/client.js';
 import { parseCookieString } from '../http/cookie-jar.js';
 import { LokalnieApiError, LokalnieWafError } from '../http/errors.js';
-import { maskProxyUrl, redactSensitiveText } from '../utils/formatters.js';
+import { maskProxyUrl, redactSensitiveText } from '../utils/redact.js';
 import { SERVER_VERSION } from '../version.js';
 import { executeToolHandler, normalizeToolPrefix, type RegisterToolsOptions } from './response.js';
 
@@ -182,6 +182,7 @@ export async function performHealthCheck(
 
       try {
         targetDomain = resolveSingleDomain(options.domain ?? DEFAULT_DOMAIN);
+        const controller = new AbortController();
         const probePromise = httpClient.requestText({
           url: `https://${targetDomain}/oferty`,
           method: 'GET',
@@ -189,12 +190,15 @@ export async function performHealthCheck(
           timeoutMs: PROBE_TIMEOUT_MS,
           maxRetries: 0,
           bypassWafCheck: true,
+          signal: controller.signal,
         });
         probePromise.catch(() => undefined);
 
         const timeoutPromise = new Promise<never>((_, reject) => {
           probeTimer = setTimeout(() => {
-            reject(new Error(`Network probe timed out after ${PROBE_TIMEOUT_MS}ms`));
+            const timeoutErr = new Error(`Network probe timed out after ${PROBE_TIMEOUT_MS}ms`);
+            controller.abort(timeoutErr);
+            reject(timeoutErr);
           }, PROBE_TIMEOUT_MS);
           if (typeof probeTimer.unref === 'function') {
             probeTimer.unref();
