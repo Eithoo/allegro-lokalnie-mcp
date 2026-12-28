@@ -137,6 +137,7 @@ export async function performHealthCheck(
     }
 
     const rawEnvCookie = process.env.LOKALNIE_SESSION_COOKIE?.trim();
+    const hasEnvCookie = Boolean(rawEnvCookie);
     let hasValidEnvCookie = false;
     if (rawEnvCookie) {
       try {
@@ -156,9 +157,9 @@ export async function performHealthCheck(
       const hasValidStored = Boolean(
         stored?.cookies?._ui_key && stored?.userId && stored.expiresAt > nowMs
       );
-      if (hasValidEnvCookie) {
+      if (hasEnvCookie) {
         authStatus[domain] = {
-          authenticated: true,
+          authenticated: hasValidEnvCookie,
           source: 'env',
         };
       } else {

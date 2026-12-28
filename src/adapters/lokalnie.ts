@@ -3,6 +3,7 @@
  * seller listings, similar offers, autocomplete suggestions, and bounded image downloads.
  */
 
+import crypto from 'node:crypto';
 import { parse } from 'node-html-parser';
 import type { AuthManager } from '../auth/manager.js';
 import { resolveCategoryPath } from '../config/categories.js';
@@ -184,13 +185,29 @@ export class LokalnieAdapter {
     return this.defaultDomain;
   }
 
-  private captureCsrfFromHtml(domain: LokalnieDomain, html: string): void {
+  private async getAnonCsrfCacheKey(domain: LokalnieDomain): Promise<string> {
+    const authGen = this.authManager?.getSessionGeneration(domain) ?? 0;
+    const uiKey = await this.httpClient.getCookieJar().getCookie(domain, '_ui_key');
+    const cookieFingerprint = uiKey
+      ? crypto.createHash('sha256').update(uiKey).digest('hex').slice(0, 16)
+      : 'anon';
+    return `${domain}:${authGen}:${cookieFingerprint}`;
+  }
+
+  private async captureCsrfFromHtml(domain: LokalnieDomain, html: string): Promise<void> {
     const token = extractCsrfFromHtml(html);
     if (!token) {
       return;
     }
+    const cacheKey = await this.getAnonCsrfCacheKey(domain);
+    const domainPrefix = `${domain}:`;
+    for (const key of this.anonCsrfCache.keys()) {
+      if (key.startsWith(domainPrefix)) {
+        this.anonCsrfCache.delete(key);
+      }
+    }
     // Keep public SSR tokens strictly isolated from AuthManager's authenticated CSRF cache.
-    this.anonCsrfCache.set(domain, token);
+    this.anonCsrfCache.set(cacheKey, token);
   }
 
   private async ensurePublicCsrfToken(domain: LokalnieDomain): Promise<string | undefined> {
@@ -198,7 +215,8 @@ export class LokalnieAdapter {
     if (fromAuth) {
       return fromAuth;
     }
-    const cached = this.anonCsrfCache.get(domain);
+    const cacheKey = await this.getAnonCsrfCacheKey(domain);
+    const cached = this.anonCsrfCache.get(cacheKey);
     if (cached) {
       return cached;
     }
@@ -206,8 +224,8 @@ export class LokalnieAdapter {
       url: `https://${domain}/oferty`,
       domain,
     });
-    this.captureCsrfFromHtml(domain, res.body);
-    return this.anonCsrfCache.get(domain);
+    await this.captureCsrfFromHtml(domain, res.body);
+    return this.anonCsrfCache.get(await this.getAnonCsrfCacheKey(domain));
   }
 
   private async resolveCitySlug(
@@ -402,7 +420,7 @@ export class LokalnieAdapter {
         }
         throw error;
       }
-      this.captureCsrfFromHtml(domain, response.body);
+      await this.captureCsrfFromHtml(domain, response.body);
 
       const parsed = parseListingPageHtml(response.body, domain);
       if (i === 0) {
@@ -714,7 +732,7 @@ export class LokalnieAdapter {
       url: resolved.url,
       domain: resolved.domain,
     });
-    this.captureCsrfFromHtml(resolved.domain, response.body);
+    await this.captureCsrfFromHtml(resolved.domain, response.body);
 
     const parsed = parseOfferPageHtml(response.body, response.url ?? resolved.url);
     if (parsed.details.id && parsed.details.slug) {
@@ -785,7 +803,7 @@ export class LokalnieAdapter {
         domain,
         searchParams: pageNum > 1 ? { page: pageNum } : undefined,
       });
-      this.captureCsrfFromHtml(domain, response.body);
+      await this.captureCsrfFromHtml(domain, response.body);
 
       const parsed = parseListingPageHtml(response.body, domain);
       if (i === 0) {

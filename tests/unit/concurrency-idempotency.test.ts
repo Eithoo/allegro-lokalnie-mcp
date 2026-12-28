@@ -171,6 +171,237 @@ describe('Milestone 7 — Concurrency, Pooling <= 2 & Idempotency Guards', () =>
     expect(res2.deduplicated).toBe(true);
   });
 
+  it('deduplicates concurrent placeBid calls targeting the same auction via slug/URL vs canonical UUID to 1 PUT', async () => {
+    const authedOffer = await fs.readFile(path.join(FIXTURES_DIR, 'oferta-auction-authed.html'), 'utf-8');
+    const biddingApiJson = await fs.readFile(path.join(FIXTURES_DIR, 'api-bidding-active.json'), 'utf-8');
+    const kontoObs = await fs.readFile(path.join(FIXTURES_DIR, 'konto-obserwowane.html'), 'utf-8');
+
+    const offerUuid = '2e489c05-922d-4ebb-a0c8-6f6dcdf466d7';
+    const offerSlug = 'karta-graficzna-sapphire-hd-7850-1gb-j4i';
+    const offerUrl = `https://allegrolokalnie.pl/oferta/${offerSlug}`;
+
+    let putCount = 0;
+    const req = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/konto/oferty/obserwowane')) {
+        return { statusCode: 200, headers: {}, body: kontoObs };
+      }
+      if (url.includes('/api/additionaldata/offers')) {
+        return {
+          statusCode: 200,
+          headers: {},
+          body: JSON.stringify([{ offer_id: offerUuid, item_id: offerSlug }]),
+        };
+      }
+      if (url.includes(`/oferta/${offerSlug}`)) {
+        return { statusCode: 200, headers: {}, body: authedOffer };
+      }
+      if (url.includes(`/api/offers/biddings/${offerUuid}`)) {
+        if (opts.method === 'PUT') {
+          putCount += 1;
+          await new Promise((r) => setTimeout(r, 35));
+          return { statusCode: 200, headers: {}, body: JSON.stringify({ ok: true }) };
+        }
+        return { statusCode: 200, headers: {}, body: biddingApiJson };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalnie-conc-alias-'));
+    const httpClient = new LokalnieHttpClient({
+      requester: req,
+      baseRetryDelayMs: 0,
+      minRequestIntervalMs: 0,
+    });
+    clients.push(httpClient);
+    const storage = new AuthStorage(path.join(tempDir, 'auth.json'));
+    const auth = new AuthManager(httpClient, storage);
+    await auth.completeLogin('_ui_key=SFMyNTY.conc.tok', 'allegrolokalnie.pl');
+
+    const adapter = new LokalnieAdapter({ httpClient, authManager: auth });
+    const service = new AuctionsService({
+      adapter,
+      httpClient,
+      authManager: auth,
+      now: () => Date.parse('2026-11-29T14:00:00Z'),
+    });
+
+    process.env.LOKALNIE_ALLOW_LIVE_BIDDING = 'true';
+
+    // Case A: URL/slug + canonical UUID concurrently with same idempotencyKey
+    const [urlRes, uuidRes] = await Promise.all([
+      service.placeBid({
+        listingId: offerUrl,
+        maxPriceLimitPln: 50,
+        dryRun: false,
+        idempotencyKey: 'alias-idem-1',
+      }),
+      service.placeBid({
+        listingId: offerUuid,
+        maxPriceLimitPln: 50,
+        dryRun: false,
+        idempotencyKey: 'alias-idem-1',
+      }),
+    ]);
+
+    expect(putCount).toBe(1);
+    expect([urlRes, uuidRes].filter((r) => r.placed && !r.deduplicated)).toHaveLength(1);
+    expect([urlRes, uuidRes].filter((r) => r.deduplicated === true)).toHaveLength(1);
+
+    // Case B: canonical UUID first + bare slug second concurrently with a fresh idempotencyKey
+    putCount = 0;
+    const [uuidFirst, slugSecond] = await Promise.all([
+      service.placeBid({
+        listingId: offerUuid,
+        maxPriceLimitPln: 50,
+        dryRun: false,
+        idempotencyKey: 'alias-idem-2',
+      }),
+      service.placeBid({
+        listingId: offerSlug,
+        maxPriceLimitPln: 50,
+        dryRun: false,
+        idempotencyKey: 'alias-idem-2',
+      }),
+    ]);
+
+    expect(putCount).toBe(1);
+    expect(uuidFirst.placed).toBe(true);
+    expect(uuidFirst.deduplicated).toBeUndefined();
+    expect(slugSecond.deduplicated).toBe(true);
+  });
+
+  it('cleans up both requestFlightKey and registeredCanonicalKey in inFlightBids when concurrent slug-vs-UUID placeBid fails validation or PUT 500, allowing retry', async () => {
+    const authedOffer = await fs.readFile(path.join(FIXTURES_DIR, 'oferta-auction-authed.html'), 'utf-8');
+    const biddingApiJson = await fs.readFile(path.join(FIXTURES_DIR, 'api-bidding-active.json'), 'utf-8');
+    const kontoObs = await fs.readFile(path.join(FIXTURES_DIR, 'konto-obserwowane.html'), 'utf-8');
+
+    const offerUuid = '2e489c05-922d-4ebb-a0c8-6f6dcdf466d7';
+    const offerSlug = 'karta-graficzna-sapphire-hd-7850-1gb-j4i';
+
+    let failNextPut = true;
+    let putCount = 0;
+    const req = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/konto/oferty/obserwowane')) {
+        return { statusCode: 200, headers: {}, body: kontoObs };
+      }
+      if (url.includes('/api/additionaldata/offers')) {
+        return {
+          statusCode: 200,
+          headers: {},
+          body: JSON.stringify([{ offer_id: offerUuid, item_id: offerSlug }]),
+        };
+      }
+      if (url.includes(`/oferta/${offerSlug}`)) {
+        await new Promise((r) => setTimeout(r, 15));
+        return { statusCode: 200, headers: {}, body: authedOffer };
+      }
+      if (url.includes(`/api/offers/biddings/${offerUuid}`)) {
+        if (opts.method === 'PUT') {
+          putCount += 1;
+          await new Promise((r) => setTimeout(r, 30));
+          if (failNextPut) {
+            return { statusCode: 500, headers: {}, body: 'Internal Server Error' };
+          }
+          return { statusCode: 200, headers: {}, body: JSON.stringify({ ok: true }) };
+        }
+        return { statusCode: 200, headers: {}, body: biddingApiJson };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalnie-conc-fail-'));
+    const httpClient = new LokalnieHttpClient({
+      requester: req,
+      baseRetryDelayMs: 0,
+      minRequestIntervalMs: 0,
+    });
+    clients.push(httpClient);
+    const storage = new AuthStorage(path.join(tempDir, 'auth.json'));
+    const auth = new AuthManager(httpClient, storage);
+    await auth.completeLogin('_ui_key=SFMyNTY.conc.fail.tok', 'allegrolokalnie.pl');
+
+    const adapter = new LokalnieAdapter({ httpClient, authManager: auth });
+    const service = new AuctionsService({
+      adapter,
+      httpClient,
+      authManager: auth,
+      now: () => Date.parse('2026-11-29T14:00:00Z'),
+    });
+
+    process.env.LOKALNIE_ALLOW_LIVE_BIDDING = 'true';
+    const internalInFlight = (service as unknown as { inFlightBids: Map<string, Promise<unknown>> })
+      .inFlightBids;
+
+    // 1. Concurrent slug (#1) + UUID (#2) where #1 fails PUT 500
+    const p1 = service.placeBid({
+      listingId: offerSlug,
+      maxPriceLimitPln: 50,
+      dryRun: false,
+      idempotencyKey: 'retry-after-500',
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const p2 = service.placeBid({
+      listingId: offerUuid,
+      maxPriceLimitPln: 50,
+      dryRun: false,
+      idempotencyKey: 'retry-after-500',
+    });
+
+    const [r1, r2] = await Promise.allSettled([p1, p2]);
+    expect(r1.status).toBe('rejected');
+    expect(r2.status).toBe('rejected');
+    expect(putCount).toBe(1);
+    expect(internalInFlight.size).toBe(0);
+
+    // Retry #3 with the same idempotencyKey succeeds cleanly
+    failNextPut = false;
+    const retryAfter500 = await service.placeBid({
+      listingId: offerUuid,
+      maxPriceLimitPln: 50,
+      dryRun: false,
+      idempotencyKey: 'retry-after-500',
+    });
+    expect(retryAfter500.placed).toBe(true);
+    expect(retryAfter500.deduplicated).toBeUndefined();
+    expect(putCount).toBe(2);
+    expect(internalInFlight.size).toBe(0);
+
+    // 2. Concurrent UUID (#1) failing BID_TOO_LOW validation + slug (#2) awaiting canonicalInFlight
+    const v1 = service.placeBid({
+      listingId: offerUuid,
+      bidAmountPln: 1,
+      maxPriceLimitPln: 50,
+      dryRun: false,
+      idempotencyKey: 'retry-after-low-bid',
+    });
+    const v2 = service.placeBid({
+      listingId: offerSlug,
+      bidAmountPln: 1,
+      maxPriceLimitPln: 50,
+      dryRun: false,
+      idempotencyKey: 'retry-after-low-bid',
+    });
+
+    const [vr1, vr2] = await Promise.allSettled([v1, v2]);
+    expect(vr1.status).toBe('rejected');
+    expect(vr2.status).toBe('rejected');
+    expect(putCount).toBe(2);
+    expect(internalInFlight.size).toBe(0);
+
+    // Retry #3 with valid bid succeeds cleanly
+    const retryAfterVal = await service.placeBid({
+      listingId: offerSlug,
+      maxPriceLimitPln: 50,
+      dryRun: false,
+      idempotencyKey: 'retry-after-low-bid',
+    });
+    expect(retryAfterVal.placed).toBe(true);
+    expect(putCount).toBe(3);
+    expect(internalInFlight.size).toBe(0);
+  });
+
   it('serializes concurrent AuthStorage saves safely without corrupting JSON', async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lokalnie-store-'));
     const authPath = path.join(tempDir, 'auth.json');

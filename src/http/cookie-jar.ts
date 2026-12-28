@@ -169,7 +169,11 @@ export class LokalnieCookieJar {
    */
   public async ingestSetCookieHeaders(
     domain: LokalnieDomain,
-    setCookieHeader: string | string[] | undefined
+    setCookieHeader: string | string[] | undefined,
+    options?: {
+      blockedCookieNames?: ReadonlySet<string>;
+      preventDeletionCookieNames?: ReadonlySet<string>;
+    }
   ): Promise<string[]> {
     if (!setCookieHeader) {
       return [];
@@ -197,6 +201,9 @@ export class LokalnieCookieJar {
         if (!name) {
           continue;
         }
+        if (options?.blockedCookieNames?.has(name)) {
+          continue;
+        }
 
         let expired = value === '';
         for (const attr of parts.slice(1)) {
@@ -221,6 +228,9 @@ export class LokalnieCookieJar {
         }
 
         if (expired) {
+          if (options?.preventDeletionCookieNames?.has(name)) {
+            continue;
+          }
           map.delete(name);
         } else {
           map.set(name, value);

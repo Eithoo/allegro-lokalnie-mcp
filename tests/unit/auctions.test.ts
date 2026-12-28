@@ -609,4 +609,247 @@ describe('Milestone 4 — AuctionsService, Bidding Guardrails & Account Parsers'
       expect(rHttp.getWafStatus('allegrolokalnie.pl').blocked).toBe(false);
     }
   });
+
+  it('hydrates cold-start stored session before /oferta/<slug> in getBiddingStatus, falls back cleanly on auth error without duplicate verify calls, and propagates WAF errors', async () => {
+    const authedOffer = await readFixture('oferta-auction-authed.html');
+    const anonOffer = await readFixture('oferta-auction-active.html');
+    const biddingApiJson = await readFixture('api-bidding-active.json');
+    const kontoObs = await readFixture('konto-obserwowane.html');
+
+    // 1. Cold-start valid stored session hydrates CookieJar BEFORE /oferta/<slug>
+    const storedDir = await fs.mkdtemp(path.join(ROOT_DIR, '.tmp-auctions-cold-'));
+    try {
+      const authPath = path.join(storedDir, 'auth.json');
+      const seedStorage = new AuthStorage(authPath);
+      await seedStorage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.stored-coldstart.tok', wdctx: 'wd-1' },
+        csrfToken: 'stored-csrf-token',
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: Date.now() - 1_000,
+        verifiedAt: Date.now() - 1_000,
+        expiresAt: Date.now() + 600_000,
+      });
+
+      const requestLog: Array<{ url: string; cookie: string }> = [];
+      const coldRequester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+        const url = String(opts.url);
+        const headers = opts.headers as Record<string, string> | undefined;
+        requestLog.push({ url, cookie: headers?.Cookie ?? '' });
+        if (url.includes('/oferta/')) {
+          return { statusCode: 200, headers: {}, body: authedOffer };
+        }
+        if (url.includes('/api/offers/biddings/')) {
+          return { statusCode: 200, headers: {}, body: biddingApiJson };
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      });
+
+      const coldHttp = new LokalnieHttpClient({
+        requester: coldRequester,
+        baseRetryDelayMs: 0,
+        minRequestIntervalMs: 0,
+      });
+      createdClients.push(coldHttp);
+      const coldStorage = new AuthStorage(authPath);
+      const coldAuth = new AuthManager(coldHttp, coldStorage);
+      const coldAdapter = new LokalnieAdapter({ httpClient: coldHttp, authManager: coldAuth });
+      const coldService = new AuctionsService({
+        adapter: coldAdapter,
+        httpClient: coldHttp,
+        authManager: coldAuth,
+        now: () => Date.parse('2026-11-29T14:00:00Z'),
+      });
+
+      expect(await coldAuth.isAuthenticatedHint('allegrolokalnie.pl')).toBe(true);
+      expect(await coldHttp.getCookieJar().getCookie('allegrolokalnie.pl', '_ui_key')).toBeUndefined();
+
+      const status = await coldService.getBiddingStatus('karta-graficzna-sapphire-hd-7850-1gb-j4i');
+      expect(status.source).toBe('authenticated_api');
+      expect(status.bidsCount).toBe(4);
+      expect(status.biddersCount).toBe(3);
+      expect(status.isAvailable).toBe(true);
+
+      const offerReq = requestLog.find((entry) => entry.url.includes('/oferta/'));
+      expect(offerReq).toBeDefined();
+      expect(offerReq?.cookie).toContain('_ui_key=SFMyNTY.stored-coldstart.tok');
+    } finally {
+      await fs.rm(storedDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+
+    // 2. Pre-hydration LokalnieAuthError falls back cleanly to anonymous SSR without calling verifySessionRemote twice
+    process.env.LOKALNIE_SESSION_COOKIE = '_ui_key=SFMyNTY.revoked-env.tok';
+    let verifyCalls = 0;
+    let biddingApiCalls = 0;
+    const authFailRequester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/konto/oferty/obserwowane')) {
+        verifyCalls += 1;
+        return {
+          statusCode: 302,
+          headers: { location: 'https://allegrolokalnie.pl/logowanie' },
+          body: '',
+        };
+      }
+      if (url.includes('/oferta/')) {
+        return { statusCode: 200, headers: {}, body: anonOffer };
+      }
+      if (url.includes('/api/offers/biddings/')) {
+        biddingApiCalls += 1;
+        return { statusCode: 200, headers: {}, body: biddingApiJson };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const { service: fallbackService, auth: fallbackAuth } = await createService(
+      authFailRequester,
+      Date.parse('2026-11-29T14:00:00Z')
+    );
+    expect(await fallbackAuth.isAuthenticatedHint('allegrolokalnie.pl')).toBe(true);
+
+    const ssrStatus = await fallbackService.getBiddingStatus('acer-predator-gamingowy-od-1-zl');
+    expect(ssrStatus.source).toBe('anonymous_ssr');
+    expect(verifyCalls).toBe(1);
+    expect(biddingApiCalls).toBe(0);
+
+    // 3. Pre-hydration LokalnieWafError propagates immediately before /oferta/<slug>
+    let offerCallsOnWaf = 0;
+    const wafRequester = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/konto/oferty/obserwowane')) {
+        return { statusCode: 429, headers: {}, body: 'allegrocaptcha challenge' };
+      }
+      if (url.includes('/oferta/')) {
+        offerCallsOnWaf += 1;
+        return { statusCode: 200, headers: {}, body: kontoObs };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const { service: wafService } = await createService(
+      wafRequester,
+      Date.parse('2026-11-29T14:00:00Z')
+    );
+    await expect(
+      wafService.getBiddingStatus('acer-predator-gamingowy-od-1-zl')
+    ).rejects.toThrow(LokalnieWafError);
+    expect(offerCallsOnWaf).toBe(0);
+  });
+
+  it('resolves hintDomain from URL vs bare UUID in cold-start getBiddingStatus and propagates transient 503 vs clean 401 SSR fallback', async () => {
+    const authedOffer = await readFixture('oferta-auction-authed.html');
+    const anonOffer = await readFixture('oferta-auction-active.html');
+    const biddingApiJson = await readFixture('api-bidding-active.json');
+    const offerUuid = '2e489c05-922d-4ebb-a0c8-6f6dcdf466d7';
+    const offerSlug = 'karta-graficzna-sapphire-hd-7850-1gb-j4i';
+
+    // 1. Cold-start URL vs bare UUID both hydrate stored session before /oferta/<slug>
+    const storedDir = await fs.mkdtemp(path.join(ROOT_DIR, '.tmp-auctions-cold-url-uuid-'));
+    try {
+      const authPath = path.join(storedDir, 'auth.json');
+      const seedStorage = new AuthStorage(authPath);
+      await seedStorage.saveSession({
+        domain: 'allegrolokalnie.pl',
+        cookies: { _ui_key: 'SFMyNTY.cold-url-uuid.tok', wdctx: 'wd-cold' },
+        csrfToken: 'cold-csrf',
+        userId: '00000000-0000-0000-0000-000000000001',
+        obtainedAt: Date.now() - 1_000,
+        verifiedAt: Date.now() - 1_000,
+        expiresAt: Date.now() + 600_000,
+      });
+
+      for (const identifier of [`https://allegrolokalnie.pl/oferta/${offerSlug}`, offerUuid]) {
+        const requestLog: Array<{ url: string; cookie: string }> = [];
+        const req = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+          const url = String(opts.url);
+          const headers = opts.headers as Record<string, string> | undefined;
+          requestLog.push({ url, cookie: headers?.Cookie ?? '' });
+          if (url.includes('/api/additionaldata/offers')) {
+            return {
+              statusCode: 200,
+              headers: {},
+              body: JSON.stringify([{ offer_id: offerUuid, item_id: offerSlug }]),
+            };
+          }
+          if (url.includes('/oferta/')) {
+            return { statusCode: 200, headers: {}, body: authedOffer };
+          }
+          if (url.includes('/api/offers/biddings/')) {
+            return { statusCode: 200, headers: {}, body: biddingApiJson };
+          }
+          throw new Error(`Unexpected URL ${url}`);
+        });
+
+        const http = new LokalnieHttpClient({
+          requester: req,
+          baseRetryDelayMs: 0,
+          minRequestIntervalMs: 0,
+        });
+        createdClients.push(http);
+        const auth = new AuthManager(http, new AuthStorage(authPath));
+        const adapter = new LokalnieAdapter({ httpClient: http, authManager: auth });
+        const svc = new AuctionsService({
+          adapter,
+          httpClient: http,
+          authManager: auth,
+          now: () => Date.parse('2026-11-29T14:00:00Z'),
+        });
+
+        const res = await svc.getBiddingStatus(identifier);
+        expect(res.source).toBe('authenticated_api');
+        const firstRequest = requestLog[0];
+        expect(firstRequest?.cookie).toContain('_ui_key=SFMyNTY.cold-url-uuid.tok');
+      }
+    } finally {
+      await fs.rm(storedDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+
+    // 2. isAuthenticatedHint=true + pre-hydration 503 -> propagates LokalnieApiError (503) without /oferta/ call
+    process.env.LOKALNIE_SESSION_COOKIE = '_ui_key=SFMyNTY.env-503-probe.tok';
+    let offerCallsOn503 = 0;
+    const req503 = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/konto/oferty/obserwowane')) {
+        return { statusCode: 503, headers: {}, body: 'Service Unavailable' };
+      }
+      if (url.includes('/oferta/')) {
+        offerCallsOn503 += 1;
+        return { statusCode: 200, headers: {}, body: anonOffer };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+    const { service: svc503 } = await createService(
+      req503,
+      Date.parse('2026-11-29T14:00:00Z')
+    );
+    await expect(svc503.getBiddingStatus(offerUuid)).rejects.toMatchObject({ statusCode: 503 });
+    expect(offerCallsOn503).toBe(0);
+
+    // 3. isAuthenticatedHint=true + pre-hydration 401 -> clean anonymous_ssr fallback without duplicate verify calls
+    let verifyCalls401 = 0;
+    let biddingApiCalls401 = 0;
+    const req401 = vi.fn<HttpRequester>().mockImplementation(async (opts) => {
+      const url = String(opts.url);
+      if (url.includes('/konto/oferty/obserwowane')) {
+        verifyCalls401 += 1;
+        return { statusCode: 401, headers: {}, body: 'Unauthorized' };
+      }
+      if (url.includes('/oferta/')) {
+        return { statusCode: 200, headers: {}, body: anonOffer };
+      }
+      if (url.includes('/api/offers/biddings/')) {
+        biddingApiCalls401 += 1;
+        return { statusCode: 200, headers: {}, body: biddingApiJson };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+    const { service: svc401 } = await createService(
+      req401,
+      Date.parse('2026-11-29T14:00:00Z')
+    );
+    const ssrOn401 = await svc401.getBiddingStatus('acer-predator-gamingowy-od-1-zl');
+    expect(ssrOn401.source).toBe('anonymous_ssr');
+    expect(verifyCalls401).toBe(1);
+    expect(biddingApiCalls401).toBe(0);
+  });
 });
