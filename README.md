@@ -4,7 +4,7 @@
 [![MCP Registry](https://img.shields.io/badge/MCP%20Registry-io.github.Eithoo%2Fallegro--lokalnie--mcp-6f42c1.svg)](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.Eithoo/allegro-lokalnie-mcp)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![Node Version](https://img.shields.io/badge/node-%3E%3D24.0.0-brightgreen.svg)](https://nodejs.org/)
-[![Model Context Protocol](https://img.shields.io/badge/MCP-1.23.0-purple.svg)](https://modelcontextprotocol.io/)
+[![Model Context Protocol](https://img.shields.io/badge/MCP-1.32.2-purple.svg)](https://modelcontextprotocol.io/)
 [![Zero Browser](https://img.shields.io/badge/Chromium-Zero%20Overhead-success.svg)]()
 [![Docker Alpine](https://img.shields.io/badge/GHCR-Alpine%20~55MB%20pull-blue.svg)](https://github.com/Eithoo/allegro-lokalnie-mcp/pkgs/container/allegro-lokalnie-mcp)
 
@@ -235,7 +235,7 @@ See [docs/installation.md](docs/installation.md) for defaults, webhook/refresh s
 
 - **Installation, Docker & Daemon Config:** [docs/installation.md](docs/installation.md)
 - **Security Policy & Bidding Guardrails:** [docs/SECURITY.md](docs/SECURITY.md)
-- **Test Infrastructure (`15` suites / `144` tests):** [docs/test-infrastructure.md](docs/test-infrastructure.md)
+- **Test Infrastructure (`15` suites / `219` tests):** [docs/test-infrastructure.md](docs/test-infrastructure.md)
 - **Contributing Guidelines:** [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)
 - **Companion OLX Marketplace MCP:** [`olx-mcp-light`](https://github.com/Eithoo/olx-mcp-light)
 

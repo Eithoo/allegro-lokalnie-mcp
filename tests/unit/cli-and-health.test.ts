@@ -9,7 +9,7 @@ import { AuthManager } from '../../src/auth/manager.js';
 import { ExecFileSessionRefreshProvider } from '../../src/auth/refresh-providers.js';
 import { AuthStorage } from '../../src/auth/storage.js';
 import { LokalnieHttpClient, type HttpRequester } from '../../src/http/client.js';
-import { formatHelpText, handleCliCommand, parseCliArgs } from '../../src/index.js';
+import { formatHelpText, handleCliCommand, parseCliArgs, runCli } from '../../src/index.js';
 import { createLokalnieMcpServer } from '../../src/server.js';
 import { performHealthCheck, PROBE_TIMEOUT_MS } from '../../src/tools/health.tools.js';
 
@@ -69,6 +69,32 @@ describe('Milestone 6 — Diagnostics, Server Factory & Strict CLI', () => {
 
     expect(formatHelpText()).toContain('allegro-lokalnie-mcp');
     expect(await handleCliCommand(parseCliArgs(['--version']))).toBe(0);
+  });
+
+  it('resolves CLI --domain aliases to allegrolokalnie.pl and rejects empty or invalid domains', async () => {
+    for (const alias of ['PL', 'Poland', 'lokalnie', 'www.allegrolokalnie.pl']) {
+      const spaceSeparated = parseCliArgs(['--domain', alias]);
+      expect(spaceSeparated.validationErrors).toBeUndefined();
+      expect(spaceSeparated.domain).toBe('allegrolokalnie.pl');
+
+      const equalsSeparated = parseCliArgs([`--domain=${alias}`]);
+      expect(equalsSeparated.validationErrors).toBeUndefined();
+      expect(equalsSeparated.domain).toBe('allegrolokalnie.pl');
+    }
+
+    for (const badArgs of [
+      ['--domain', ''],
+      ['--domain='],
+      ['--domain', '   '],
+      ['--domain=   '],
+      ['--domain', 'evil.example'],
+      ['--domain=evil.example'],
+      ['--domain'],
+    ]) {
+      const parsed = parseCliArgs(badArgs);
+      expect(parsed.validationErrors?.length).toBeGreaterThan(0);
+      expect(await handleCliCommand(parsed)).toBe(1);
+    }
   });
 
   it('treats expired stored sessions as unauthenticated in performHealthCheck and avoids mixing env metadata', async () => {
@@ -511,6 +537,59 @@ describe('Milestone 6 — Diagnostics, Server Factory & Strict CLI', () => {
       expect(observedSignal?.aborted).toBe(true);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('executes runCli --check-health with resolved domain aliases and returns exit 0 on ok, 1 on degraded or invalid --domain', async () => {
+    tempDir = await fs.mkdtemp(path.join(ROOT_DIR, '.tmp-cli-health-'));
+    process.env.LOKALNIE_AUTH_PATH = path.join(tempDir, 'auth.json');
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    try {
+      const okPl = await runCli(['--check-health', '--domain=PL', '--tool-mode=basic']);
+      expect(okPl).toBe(0);
+      const plReport = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0])) as {
+        status: string;
+        toolMode: string;
+      };
+      expect(plReport.status).toBe('ok');
+      expect(plReport.toolMode).toBe('basic');
+
+      const okPoland = await runCli(['--check-health', '--domain', 'Poland']);
+      expect(okPoland).toBe(0);
+
+      for (const badArgs of [
+        ['--check-health', '--domain='],
+        ['--check-health', '--domain', ''],
+        ['--check-health', '--domain'],
+        ['--domain', '--help'],
+      ]) {
+        expect(await runCli(badArgs)).toBe(1);
+      }
+
+      const reqSpy = vi
+        .spyOn(LokalnieHttpClient.prototype, 'requestText')
+        .mockRejectedValueOnce(new Error('simulated probe failure'));
+      try {
+        const degradedExit = await runCli(['--check-health', '--probe-network', '--domain=PL']);
+        expect(degradedExit).toBe(1);
+        const degradedReport = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0])) as {
+          status: string;
+          probeResult?: { success: boolean; domain: string };
+        };
+        expect(degradedReport.status).toBe('degraded');
+        expect(degradedReport.probeResult).toMatchObject({
+          success: false,
+          domain: 'allegrolokalnie.pl',
+        });
+      } finally {
+        reqSpy.mockRestore();
+      }
+    } finally {
+      logSpy.mockRestore();
+      stderrSpy.mockRestore();
     }
   });
 });

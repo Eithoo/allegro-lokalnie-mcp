@@ -28,7 +28,7 @@
 4. **HTTP Transport & Proxy Layer (`src/http/`)**:
    - `LokalnieHttpClient` (`client.ts`): wraps `got-scraping` with HTTP/2 + Chrome TLS fingerprint impersonation and per-domain `sessionToken` pinning.
    - Connection pooling via singleton `http.Agent` + `https.Agent` (`keepAlive: true`, `maxSockets: 2`, `maxFreeSockets: 2`, `timeout: 60_000`) torn down cleanly on `destroy()` / `close()`.
-   - Serialized jittered request pacing queue (`minRequestIntervalMs >= 350–500 ms`).
+   - Serialized jittered request pacing queue (`minRequestIntervalMs = 900 ms` + `0–300 ms` jitter, `maxRequestsPerMinute = 20`).
    - Idempotent retry policy: auto-retries (`maxRetries: 2`) **ONLY on `GET`** for transient statuses (`408, 429, 500, 502, 503, 504` when not WAF-challenged) and transient socket errors (`ECONNRESET, ETIMEDOUT, EAI_AGAIN, ENOTFOUND, ECONNREFUSED, EPIPE`), honoring `Retry-After` headers with exponential backoff + jitter capped at `10,000 ms`. **Zero auto-retries on `POST`, `PUT`, or `DELETE`**.
    - Bounded downloads (`5 MiB` default image cap in `fetchImageAsBase64`, `10 MiB` default text/JSON response cap), strict HTTPS `allegrolokalnie.pl` / CDN SSRF checks + public-IP DNS checks (`createSafeDnsLookup` + `validateResolvedHostIps`) + manual redirect loop capped at `<= 3` hops.
    - Per-domain 5-minute **WAF circuit-breaker cooldown** (`LOKALNIE_WAF_BLOCKED`) triggered on `403`/`429` or `HTTP 200` `allegrocaptcha`/DataDome interstitials.
@@ -106,7 +106,7 @@
 | M0 | Live Probing, WAF Longevity & Fixtures | Verify public SSR auction state, `discover_ending_auctions` sweep strategy, `GET /api/similar_offers`, authed Tier B `/api/offers/biddings/{id}` + `/konto/*` + GraphQL, `/wiadomosci` recon, WAF pacing, and save sanitized `tests/fixtures/` | none | DONE |
 | M1 | Scaffold, Types, Errors & Core Utilities | Create `AGENTS.md`, build configs, leaf `config/*` + `version.ts`, `types/*`, `http/errors.ts`, `utils/*` | M0 | DONE |
 | M2 | HTTP Transport, WAF Breaker & Auth Layer | Build `LokalnieHttpClient`, `CookieJar`, SSRF/DNS protection, `AuthStorage`, `AuthManager`, and 4 auth tools | M1 | DONE |
-| M3 | `cheerio` Parsers & 6 Search/Browse Tools | Build `listing.parser.ts`, `offer.parser.ts`, `LokalnieAdapter`, and 6 zero-auth search/browse tools (`basic` + `full`) | M2 | DONE |
+| M3 | `node-html-parser` Parsers & 6 Search/Browse Tools | Build `listing.parser.ts`, `offer.parser.ts`, `LokalnieAdapter`, and 6 zero-auth search/browse tools (`basic` + `full`) | M2 | DONE |
 | M4 | Auctions & Guarded Bidding Engine | Build `AuctionsService`, `discover_ending_auctions`, dual-path `get_bidding_status`, 6-guardrail `place_bid`, and `list_my_bids` | M3 | DONE |
 | M5 | Favorites & Saved Searches | Build `account.parser.ts`, `FavoritesService`, and 5 favorites/saved-search tools | M2, M3 | DONE |
 | M6 | Diagnostics, Composable Server & CLI | Build `check_health`, `createLokalnieMcpServer({ server, toolPrefix })`, `src/index.ts` CLI & signal shutdown | M3, M4, M5 | DONE |
@@ -277,7 +277,7 @@ allegro-lokalnie-mcp/
 │   ├── http/                     <-- client.ts, errors.ts, cookie-jar.ts
 │   ├── auth/                     <-- storage.ts, manager.ts
 │   ├── parsers/                  <-- node-html-parser parsers (listing, offer, account)
-│   ├── adapters/                 <-- base.ts, lokalnie.ts
+│   ├── adapters/                 <-- lokalnie.ts
 │   ├── features/                 <-- auctions.ts, favorites.ts
 │   ├── tools/                    <-- response.ts, search, auctions, auth, favorites, health
 │   └── utils/                    <-- currency.ts, formatters.ts, lru-cache.ts, logger.ts

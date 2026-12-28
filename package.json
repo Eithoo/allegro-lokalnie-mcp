@@ -20,7 +20,8 @@
     "access": "public"
   },
   "files": [
-    "dist",
+    "dist/index.js",
+    "dist/index.d.ts",
     "README.md",
     "docs/CONTRIBUTING.md",
     "docs/SECURITY.md",
@@ -34,7 +35,7 @@
     "dev": "tsup --watch",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
-    "test": "node -e \"const p=process.cwd();const c=process.platform==='win32'&&p[0]>='a'&&p[0]<='z'&&p[1]===':'?p[0].toUpperCase()+p.slice(1):p;const {spawnSync}=require('child_process');const r=spawnSync(process.platform==='win32'?'npx.cmd':'npx',['vitest','run',...process.argv.slice(1)],{cwd:c,stdio:'inherit',shell:true});process.exit(r.status??0)\"",
+    "test": "node -e \"const p=process.cwd();const c=process.platform==='win32'&&p[0]>='a'&&p[0]<='z'&&p[1]===':'?p[0].toUpperCase()+p.slice(1):p;const {spawnSync}=require('child_process');const path=require('path');const r=spawnSync(process.execPath,[path.join(c,'node_modules','vitest','vitest.mjs'),'run',...process.argv.slice(1)],{cwd:c,stdio:'inherit'});process.exit(r.signal?1:(r.status??1))\" --",
     "test:watch": "vitest"
   },
   "keywords": [
